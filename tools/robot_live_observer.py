@@ -48,6 +48,9 @@ REASONS = frozenset("""
     response_read_failed invalid_session_response session_window_too_short
     invalid_capture_prefix unsolicited_audio incomplete_live_turn session_limit
     provider_going_away utterance_limit fixture_speech fixture_timeout socket_config_failed
+    unavailable barge_capture_failed barge_capture_timeout
+    reference_discontinuity monitor_timeout
+    early_response_limit
 """.split())
 ENUMS = {
     "reason": REASONS,
@@ -69,9 +72,10 @@ SCHEMAS = {
     "TRIGGER": "request wake_count reused mono_us",
     "CAPTURE": "job turn request samples captured_samples published_samples uploaded_samples discarded_samples frames speech_frames longest accepted endpoint reason status duration_ms elapsed_ms endpoint_ms queue_max queue_capacity queue_high_water queue_overflows quiet audio_uploaded mono_us start_us end_us speech_end_us pre_roll_samples pcm_shift clipped rms peak",
     "INPUT": "job turn request bytes chunks frames samples stream_ended ended input_cleared elapsed_ms upload_ms live captured_samples discarded_samples",
-    "TURN": "job turn complete audio_bytes chunks sample_rate played_samples duration_ms rms peak clipped playback_ms underruns prebuffer_ms queue_max queue_high_water queue_capacity streamed streaming mono_us",
+    "TURN": "job turn complete audio_bytes chunks sample_rate played_samples duration_ms rms peak clipped playback_ms underruns prebuffer_ms queue_max queue_high_water queue_capacity streamed streaming mono_us interrupted",
     "TIMING": "job turn capture_ms upload_ms first_audio_ms first_play_ms first_pcm_ms generation_complete_ms turn_complete_ms playback_start_ms elapsed_ms connect_ms setup_ms ready_ms upgrade_ms end_to_speech_ms end_to_playback_ms mono_us speech_end_us start_us end_us capture_end_us first_audio_us playback_start_us first_play_us",
-    "RESULT": "job ok http reason upgrade_http setup_ack close_sent close_ack close_code turns completed_turns quiet_discards elapsed_ms cleanup same_connection fixture captures followup_captures input_bytes played_samples streaming session_ms",
+    "RESULT": "job ok http reason upgrade_http setup_ack close_sent close_ack close_code turns completed_turns quiet_discards elapsed_ms cleanup same_connection fixture captures followup_captures input_bytes played_samples streaming session_ms interrupted_turns",
+    "BARGE_IN": "turn armed reason accepted next_turn request limit server_interrupted early_response discarded",
     "WARM": "job ready warm idle_ms remaining_ms turns wake_armed state reason timeout_ms connection_open",
     "WAKE": "job turn count warm reused source mono_us",
     "CONNECTION_TIMING": "job upgrade_ms ready_ms elapsed_ms reused tcp_nodelay",
@@ -86,8 +90,9 @@ SCHEMAS = {
 }
 SCHEMAS = {event: frozenset(fields.split()) for event, fields in SCHEMAS.items()}
 BOOL_FIELDS = frozenset("enabled auto_wake heartbeat_required active busy ready warm wake_armed configured wifi paused admission_open accepted quiet audio_uploaded stream_ended ended input_cleared live complete streamed streaming ok setup_ack close_sent close_ack cleanup same_connection fixture reused sent ack stream_input stream_output connection_during_capture warm_wake automatic_replay connection_open".split())
-BOOL_FIELDS = BOOL_FIELDS | {"microphone", "tcp_nodelay"}
+BOOL_FIELDS = BOOL_FIELDS | {"microphone", "tcp_nodelay", "interrupted", "armed", "limit", "server_interrupted", "early_response"}
 SIGNED_FIELDS = frozenset("returned system_errno socket_errno tls_status tls_error rssi last_return".split())
+TURN_COUNT_FIELDS = frozenset("turn next_turn turns completed_turns interrupted_turns max_turns".split())
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 LINE = re.compile(r"^(?:(?:I|W|E) \((\d+)\) )?LiveConversation: ([A-Z][A-Z0-9_]*) (.+)$")
 
@@ -120,7 +125,7 @@ def parse_live_line(line):
             number = int(value)
             if not -(2**63) <= number <= 2**63 - 1 or (key in BOOL_FIELDS and number not in {0, 1}):
                 raise CheckFailure("Out-of-range live numeric metadata; contents suppressed.")
-            if (key == "turn" and number > 8) or (key == "sample_rate" and number not in {16000, 24000}):
+            if (key in TURN_COUNT_FIELDS and number > 2**32 - 1) or (key == "sample_rate" and number not in {16000, 24000}):
                 raise CheckFailure("Live metadata exceeded its controlled policy; contents suppressed.")
             fields[key] = number
     result = {"event": event, "fields": fields}

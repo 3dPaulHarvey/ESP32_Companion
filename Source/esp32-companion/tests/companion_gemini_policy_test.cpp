@@ -26,6 +26,22 @@ constexpr bool LargestPath() {
     return EncodePath(std::string_view(token.data(), token.size()), path.data(), path.size(), used) &&
         used == kPathPrefix.size() + token.size() * 3 && path[used] == 0;
 }
+constexpr bool BridgePathEscapesCredential() {
+    char target[512]{};
+    std::size_t used = 0;
+    if (!EncodePath("opaque/key?injected=yes&tail", target, sizeof(target), used, companion_session::Endpoint::VoiceBridge)) return false;
+    return std::string_view(target) == "/device/voice?access_token=opaque%2Fkey%3Finjected%3Dyes%26tail" && used == std::string_view(target).size();
+}
+constexpr bool BridgePathLimits() {
+    std::array<char, 8192> token{};
+    for (auto& c : token) c = '/';
+    std::array<char, kPathCapacity> target{};
+    std::size_t used = 0;
+    if (!EncodePath(std::string_view(token.data(), token.size()), target.data(), target.size(), used, companion_session::Endpoint::VoiceBridge) ||
+        used != kVoiceBridgePathPrefix.size() + token.size() * 3 || target[used]) return false;
+    return !EncodePath("public-session-ticket", target.data(), kVoiceBridgePathPrefix.size() + 1, used, companion_session::Endpoint::VoiceBridge) && used == 0 &&
+        !EncodePath("public-session-ticket", target.data(), target.size(), used, static_cast<companion_session::Endpoint>(99));
+}
 constexpr bool TransportChunks() {
     FrameTracker frames;
     if (!frames.Begin(2, true, 20) || frames.Append(7) != PieceResult::Pending || !frames.active()) return false;
@@ -67,6 +83,8 @@ constexpr bool ResetBetweenMessages() {
 static_assert(PathEscapesCredential());
 static_assert(PathLimits());
 static_assert(LargestPath());
+static_assert(BridgePathEscapesCredential());
+static_assert(BridgePathLimits());
 static_assert(IsSetupComplete("{\"setupComplete\":{}}"));
 static_assert(IsSetupComplete(" { \"setupComplete\" : { } } \n"));
 static_assert(!IsSetupComplete("{\"error\":{\"message\":\"setupComplete\"}}"));

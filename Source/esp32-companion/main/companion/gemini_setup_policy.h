@@ -5,21 +5,27 @@
 namespace companion_gemini {
 inline constexpr std::size_t kMessageLimit = 16384;
 inline constexpr std::string_view kPathPrefix = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained?access_token=";
+inline constexpr std::string_view kVoiceBridgePathPrefix = "/device/voice?access_token=";
+inline constexpr std::string_view kVoiceBridgeInterrupt = "{\"voiceBridge\":{\"interrupt\":true}}";
 inline constexpr std::size_t kPathCapacity = kPathPrefix.size() + 3 * 8192 + 1;
+static_assert(kVoiceBridgePathPrefix.size() <= kPathPrefix.size());
 
 constexpr bool Unreserved(unsigned char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
         (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
 }
 
-constexpr bool EncodePath(std::string_view temporary, char* target, std::size_t capacity, std::size_t& used) {
+constexpr bool EncodePath(std::string_view temporary, char* target, std::size_t capacity, std::size_t& used,
+                          companion_session::Endpoint endpoint = companion_session::Endpoint::Gemini) {
     used = 0;
-    if (!target || temporary.size() < 16 || temporary.size() > 8192 || capacity <= kPathPrefix.size()) return false;
+    if (!companion_session::Host(endpoint)) return false;
+    const auto prefix = endpoint == companion_session::Endpoint::VoiceBridge ? kVoiceBridgePathPrefix : kPathPrefix;
+    if (!target || temporary.size() < 16 || temporary.size() > 8192 || capacity <= prefix.size()) return false;
     for (char c : temporary) if (c < 0x21 || c > 0x7e) return false;
-    std::size_t required = kPathPrefix.size();
+    std::size_t required = prefix.size();
     for (unsigned char c : temporary) required += Unreserved(c) ? 1 : 3;
     if (required >= capacity) return false;
-    for (char c : kPathPrefix) target[used++] = c;
+    for (char c : prefix) target[used++] = c;
     constexpr char hex[] = "0123456789ABCDEF";
     for (unsigned char c : temporary) {
         if (Unreserved(c)) target[used++] = static_cast<char>(c);

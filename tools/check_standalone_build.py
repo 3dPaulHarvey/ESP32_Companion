@@ -73,11 +73,16 @@ def main():
     for path in (fw / "tests").glob("companion_*policy_test.cpp"):
         assert any(Path(c["file"]).resolve() == path.resolve() for c in commands), path.name
         tests[path.name] = len(re.findall(r"static_assert\(", path.read_text(encoding="utf-8")))
-    assert sum(tests.values()) == 206, tests
+    assert sum(tests.values()) >= 238, tests
+    assert b"BARGE_IN turn=%u accepted=1" in image
+    assert b"reference=dma trigger_ms=200 pre_roll_ms=320" in image
+    assert any(c["file"].replace("\\", "/").endswith("/barge_in_fixture.cc") for c in commands) == args.fixture
+    assert (b"barge_fixture" in image) == args.fixture
     assert b"WRITE_POLICY version=1 resume_partial=1 frame_timeout_ms=1000 question_retries=0" in image
     assert (b"WRITE_FAULT injected=" in image) == args.fixture
     assert (b"LIVE_FIXTURE_BEGIN" in image) == args.fixture
     assert b"LIVE_FEATURE version=1 connection_during_capture=1 warm_wake=1 automatic_replay=0" in image
+    assert b"max_turns=0 quiet_ms=10000 silence_ms=600 max_capture_ms=10000 idle_ms=30000 session_ms=240000" in image
     assert b"WIFI_RADIO power_save=0 performance=%d" in image
     report = {"firmware_bytes": len(image), "firmware_sha256": hashlib.sha256(image).hexdigest(),
         "backup_bytes": len(raw), "backup_sha256": backup_sha, "backup_contains_verified_followup": True,
@@ -85,8 +90,10 @@ def main():
         "nvs_preserved": True, "fixture_disabled": not args.fixture, "capture_shift": 15, "wake_shift": 12,
         "capture_samples": 64000, "boot_wifi": True, "auto_wake": not args.fixture, "pc_heartbeat_required": False,
         "max_conversation_turns": 2, "failure_cooldown_ms": 30000, "assertions": tests,
-        "live_max_conversation_turns": 8, "live_end_silence_ms": 600, "live_capture_max_ms": 10000,
-        "live_quiet_wait_ms": 4000, "live_idle_ms": 30000, "live_session_ms": 120000,
+        "live_max_conversation_turns": None, "live_end_silence_ms": 600, "live_capture_max_ms": 10000,
+        "live_quiet_wait_ms": 10000, "live_idle_ms": 30000, "live_session_ms": 240000,
+        "barge_in_compiled": True, "barge_speech_run_ms": 200, "barge_pre_roll_ms": 320,
+        "barge_reference": "dma", "barge_fixture_excluded": not args.fixture,
         "radio_power_saving_disabled": True, "live_fixture_excluded": not args.fixture,
         "tcp_send_buffer_bytes": 5760, "tcp_receive_window_bytes": 5760, "tcp_receive_mailbox": 6,
         "compiled_assertions": sum(tests.values()), "build_directory": str(build),

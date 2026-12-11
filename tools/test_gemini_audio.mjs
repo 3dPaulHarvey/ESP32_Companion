@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { connect } from "./check_gemini_session.mjs";
+import { connect, validateSession } from "./check_gemini_session.mjs";
 
 const publicToken = "auth_tokens/public-fixture-not-a-credential";
 const replyPcm = Buffer.from([1, 0, 255, 255]);
+const googleEndpoint = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained";
+const bridgeEndpoint = "wss://esp32-companion-control.stiener.workers.dev/device/voice";
+const publicTicket = "ab".repeat(32);
 
 function fakeRuntime(mode = "normal") {
   const instances = [];
@@ -13,8 +16,9 @@ function fakeRuntime(mode = "normal") {
     bufferedAmount = 0;
     sent = [];
     closes = 0;
-    constructor() {
+    constructor(url) {
       super();
+      this.url = new URL(url);
       instances.push(this);
       queueMicrotask(() => {
         this.readyState = 1;
@@ -103,6 +107,8 @@ test("setup-only mode still sends just setup and closes", async () => {
   assert.equal(result.pcm.length, 0);
   assert.equal(result.inputBytesSent, 0);
   assert.equal(runtime.instances[0].closes, 1);
+  assert.equal(runtime.instances[0].url.origin + runtime.instances[0].url.pathname, googleEndpoint);
+  assert.equal(runtime.instances[0].url.searchParams.get("access_token"), publicToken);
 });
 
 test("text-greeting mode still sends one user turn and receives audio", async () => {
@@ -115,4 +121,55 @@ test("text-greeting mode still sends one user turn and receives audio", async ()
   assert.equal(socket.sent[1].clientContent.turns[0].parts[0].text, "In one short sentence, say hello and tell me you are ready to chat.");
   assert.equal(result.inputBytesSent, 0);
   assert.deepEqual(result.pcm, replyPcm);
+});
+
+test("approved bridge metadata selects the stable Worker route and sends the one-use ticket", async () => {
+  const now = Date.now();
+  const session = {
+    token: publicTicket, model: "models/gemini-3.8-live", websocket_url: bridgeEndpoint,
+    expires_at: new Date(now + 300000).toISOString(), new_session_expires_at: new Date(now + 60000).toISOString(),
+  };
+  validateSession(session, now);
+  const runtime = fakeRuntime();
+  const result = await connect(session.token, { speak: true, endpoint: session.websocket_url }, runtime);
+  const socket = runtime.instances[0];
+  assert.equal(socket.url.origin + socket.url.pathname, bridgeEndpoint);
+  assert.equal(socket.url.searchParams.get("access_token"), publicTicket);
+  assert.deepEqual([...socket.url.searchParams.keys()], ["access_token"]);
+  assert.deepEqual(socket.sent[0], { setup: { model: "models/gemini-3.8-live" } });
+  assert.deepEqual(result.pcm, replyPcm);
+});
+
+test("endpoint substitution and malformed bridge tickets fail before constructing a socket", async () => {
+  const endpoints = [
+    "wss://untrusted.example/device/voice", bridgeEndpoint + "/", bridgeEndpoint + "?access_token=other",
+    bridgeEndpoint.replace("wss:", "ws:"), bridgeEndpoint.replace("stiener", "attacker"),
+    googleEndpoint + "?model=other", "wss://user:pass@esp32-companion-control.stiener.workers.dev/device/voice",
+  ];
+  const runtime = fakeRuntime();
+  for (const endpoint of endpoints) {
+    await assert.rejects(connect(publicTicket, { endpoint }, runtime), /endpoint is not approved/);
+  }
+  for (const token of [publicToken, publicTicket.toUpperCase(), publicTicket.slice(1), " " + publicTicket, null]) {
+    await assert.rejects(connect(token, { endpoint: bridgeEndpoint }, runtime), /credential is invalid/);
+  }
+  assert.equal(runtime.instances.length, 0);
+});
+
+test("both route contracts retain the same bounded expiration and exact session fields", () => {
+  const now = Date.now();
+  const base = {
+    token: publicToken, model: "models/gemini-3.8-live", websocket_url: googleEndpoint,
+    expires_at: new Date(now + 300000).toISOString(), new_session_expires_at: new Date(now + 60000).toISOString(),
+  };
+  validateSession(base, now);
+  validateSession({ ...base, token: publicTicket, websocket_url: bridgeEndpoint }, now);
+  for (const changes of [
+    { model: "another-model" }, { extra: true }, { websocket_url: "wss://untrusted.example" },
+    { expires_at: new Date(now + 600000).toISOString() },
+    { new_session_expires_at: new Date(now - 1).toISOString() },
+    { expires_at: "invalid" }, { token: "short" },
+  ]) {
+    assert.throws(() => validateSession({ ...base, ...changes }, now));
+  }
 });

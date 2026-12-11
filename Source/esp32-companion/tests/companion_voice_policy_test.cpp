@@ -29,6 +29,19 @@ constexpr bool AudioCapacityBound() {
     return json.Parse(kAudio) && Consume(json, pcm.data(), pcm.size(), state, reason) &&
         !Consume(json, pcm.data(), pcm.size(), state, reason) && state.bytes == 4;
 }
+constexpr bool SelectedAudioCapacityBound(std::size_t limit) {
+    JsonDocument json; AudioState state; std::array<std::uint8_t, kBridgeAudioLimit> pcm{}; const char* reason = "none";
+    state.bytes = limit - 4;
+    if (!json.Parse(kAudio) || !Consume(json, pcm.data(), pcm.size(), state, reason, true, true, limit) || state.bytes != limit) return false;
+    return !Consume(json, pcm.data(), pcm.size(), state, reason, true, true, limit) && state.bytes == limit;
+}
+constexpr bool BridgeCapacityRequiresExplicitSelection() {
+    JsonDocument json; AudioState state; std::array<std::uint8_t, kBridgeAudioLimit> pcm{}; const char* reason = "none";
+    state.bytes = kAudioLimit;
+    return json.Parse(kAudio) && !Consume(json, pcm.data(), pcm.size(), state, reason, true, true) &&
+        Consume(json, pcm.data(), pcm.size(), state, reason, true, true, kBridgeAudioLimit) && state.bytes == kAudioLimit + 4 &&
+        !Consume(json, pcm.data(), pcm.size(), state, reason, true, true, kBridgeAudioLimit + 1);
+}
 constexpr bool TokenBound() {
     std::array<char, 1024> text{}; std::size_t i = 0;
     for (char c : std::string_view("{\"items\":[")) text[i++] = c;
@@ -105,6 +118,57 @@ constexpr bool InvalidLiveGoAwayRejected() {
     JsonDocument json; AudioState state; std::array<std::uint8_t, 4> pcm{}; const char* reason = "none";
     return json.Parse("{\"goAway\":true}") && !Consume(json, pcm.data(), pcm.size(), state, reason, true, true) && !state.go_away;
 }
+constexpr bool LiveInterruptionWithoutAudio() {
+    JsonDocument json; AudioState state; std::array<std::uint8_t, 4> pcm{}; const char* reason = "none";
+    return json.Parse("{\"serverContent\":{\"interrupted\":true}}") &&
+        Consume(json, pcm.data(), pcm.size(), state, reason, true, true) && state.interrupted &&
+        !state.turn_complete && !state.generation_complete && !state.bytes &&
+        json.Parse("{\"serverContent\":{\"turnComplete\":true}}") &&
+        Consume(json, pcm.data(), pcm.size(), state, reason, true, true) && state.turn_complete;
+}
+constexpr bool LiveInterruptionDiscardsTail(bool after_generation) {
+    JsonDocument json; AudioState state; std::array<std::uint8_t, 4> pcm{}; const char* reason = "none";
+    if (!json.Parse(kAudio) || !Consume(json, pcm.data(), pcm.size(), state, reason, true, true)) return false;
+    if (after_generation) {
+        if (!json.Parse("{\"serverContent\":{\"generationComplete\":true}}") ||
+            !Consume(json, pcm.data(), pcm.size(), state, reason, true, true)) return false;
+    }
+    if (!json.Parse("{\"serverContent\":{\"interrupted\":true}}") ||
+        !Consume(json, pcm.data(), pcm.size(), state, reason, true, true) || !state.interrupted) return false;
+    // The PCM buffer is already full. Discarding the old response must not
+    // overwrite it or fail merely because those samples will not be played.
+    if (!json.Parse(kAudio) || !Consume(json, pcm.data(), pcm.size(), state, reason, true, true) ||
+        state.bytes != 4 || state.chunks != 1 || pcm[0] != 1 || pcm[3] != 255) return false;
+    return json.Parse("{\"serverContent\":{\"turnComplete\":true}}") &&
+        Consume(json, pcm.data(), pcm.size(), state, reason, true, true) && state.turn_complete;
+}
+constexpr bool LiveInterruptionAndCompletionTogether() {
+    JsonDocument json; AudioState state; std::array<std::uint8_t, 4> pcm{}; const char* reason = "none";
+    return json.Parse("{\"serverContent\":{\"interrupted\":true,\"turnComplete\":true}}") &&
+        Consume(json, pcm.data(), pcm.size(), state, reason, true, true) && state.interrupted && state.turn_complete && !state.bytes;
+}
+constexpr bool LiveInterruptionRejectsMalformedTail() {
+    JsonDocument json; AudioState state; std::array<std::uint8_t, 4> pcm{}; const char* reason = "none";
+    state.interrupted = true;
+    return json.Parse("{\"serverContent\":{\"modelTurn\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"audio/pcm;rate=24000\",\"data\":\"AQD//x==\"}}]}}}") &&
+        !Consume(json, pcm.data(), pcm.size(), state, reason, true, true) && !state.bytes;
+}
+constexpr bool LiveInterruptionBoundaryRemainsStrict() {
+    JsonDocument json; AudioState state; std::array<std::uint8_t, 4> pcm{}; const char* reason = "none";
+    state.interrupted = state.turn_complete = true;
+    return json.Parse(kAudio) && !Consume(json, pcm.data(), pcm.size(), state, reason, true, true) && !state.bytes;
+}
+constexpr bool LiveInterruptionResetAcceptsNextReply() {
+    JsonDocument json; AudioState state; std::array<std::uint8_t, 4> pcm{}; const char* reason = "none";
+    if (!json.Parse("{\"serverContent\":{\"interrupted\":true,\"turnComplete\":true}}") ||
+        !Consume(json, pcm.data(), pcm.size(), state, reason, true, true)) return false;
+    state = {};
+    return json.Parse(kAudio) && Consume(json, pcm.data(), pcm.size(), state, reason, true, true) &&
+        state.bytes == 4 && !state.interrupted && !state.turn_complete;
+}
+static_assert(SelectedAudioCapacityBound(kAudioLimit));
+static_assert(SelectedAudioCapacityBound(kBridgeAudioLimit));
+static_assert(BridgeCapacityRequiresExplicitSelection());
 static_assert(JsonAccepts("{\"usageMetadata\":{\"totalTokenCount\":12,\"x\":-1.25e+2},\"serverContent\":{\"outputTranscription\":{\"text\":\"hi\\nthere\\u0021\"}}}"));
 static_assert(!JsonAccepts("{\"x\":1,\"x\":2}"));
 static_assert(!JsonAccepts("{\"x\":{\"a\":1,\"a\":2}}"));
@@ -153,4 +217,11 @@ static_assert(TurnCompletionFallback());
 static_assert(!VoiceAccepts("{\"serverContent\":{\"generationComplete\":\"true\"}}"));
 static_assert(LiveGoAwayOnlyClosesAdmission());
 static_assert(InvalidLiveGoAwayRejected());
+static_assert(LiveInterruptionWithoutAudio());
+static_assert(LiveInterruptionDiscardsTail(false));
+static_assert(LiveInterruptionDiscardsTail(true));
+static_assert(LiveInterruptionAndCompletionTogether());
+static_assert(LiveInterruptionRejectsMalformedTail());
+static_assert(LiveInterruptionBoundaryRemainsStrict());
+static_assert(LiveInterruptionResetAcceptsNextReply());
 }  // namespace

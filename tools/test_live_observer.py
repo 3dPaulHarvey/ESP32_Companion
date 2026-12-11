@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from check_esp32_session import CheckFailure
+from check_live_stream_fixture import WarmReusePlan
 from robot_live_observer import LiveLines, LiveReport, ReadOnlyLiveDevice, observe, parse_live_line
 
 
@@ -40,16 +41,35 @@ class LiveObserverChecks(unittest.TestCase):
             {"event": "UI", "device_ms": 123, "fields": {"state": "ASK_NOW", "turn": 1, "warm": 0}}])
         self.assertEqual(lines.feed("OtherTag: transcript is ignored\n"), [])
 
-    def test_multiple_wakes_quiet_and_eight_turns_are_metadata(self):
+    def test_multiple_wakes_quiet_and_turns_beyond_eight_are_metadata(self):
         lines = LiveLines()
         trace = "LiveConversation: WARM job=7 warm=1 idle_ms=30000 turns=1\n"
         trace += "LiveConversation: WAKE job=7 turn=2 warm=1 reused=1 source=warm_wake\n"
         trace += "LiveConversation: CAPTURE turn=2 samples=64000 frames=200 accepted=0 reason=quiet_timeout audio_uploaded=0\n"
-        trace += "LiveConversation: INPUT turn=8 bytes=96000 chunks=75 stream_ended=1 live=1\n"
+        trace += "LiveConversation: INPUT turn=12 bytes=96000 chunks=75 stream_ended=1 live=1\n"
         events = lines.feed(trace)
         self.assertEqual(len(events), 4)
         self.assertEqual(events[2]["fields"]["audio_uploaded"], 0)
-        self.assertEqual(events[3]["fields"]["turn"], 8)
+        self.assertEqual(events[3]["fields"]["turn"], 12)
+
+    def test_ten_turn_fixture_reuses_once_per_warm_interval(self):
+        plan = WarmReusePlan(4)
+        self.assertEqual(plan.expected_turns, 10)
+        for turns in (2, 4, 6, 8):
+            self.assertTrue(plan.on_warm({"turns": turns}))
+            self.assertFalse(plan.on_warm({"turns": turns}))
+        self.assertFalse(plan.on_warm({"turns": 10}))
+        self.assertEqual(plan.issued, 4)
+        self.assertFalse(plan.on_warm({"turns": 10}))
+        with self.assertRaises(CheckFailure):
+            plan.on_warm({"turns": 12})
+
+    def test_fixture_reuse_rejects_skipped_or_missing_turns(self):
+        for fields in ({}, {"turns": 1}, {"turns": 4}):
+            plan = WarmReusePlan(1)
+            with self.subTest(fields=fields), self.assertRaises(CheckFailure):
+                plan.on_warm(fields)
+            self.assertEqual(plan.issued, 0)
 
     def test_finalized_firmware_fields_and_failure_codes_are_retained(self):
         trace = ("LiveConversation: LIVE_FEATURE version=1 connection_during_capture=1 warm_wake=1 automatic_replay=0\n"
@@ -76,7 +96,7 @@ class LiveObserverChecks(unittest.TestCase):
             "LiveConversation: SECRET value=123",
             "LiveConversation: INPUT bytes=10 bytes=20",
             "LiveConversation: INPUT bytes=-1",
-            "LiveConversation: TURN turn=9",
+            "LiveConversation: TURN turn=4294967296",
             "LiveConversation: CAPTURE accepted=2",
             "LiveConversation: TIMING mono_us=99999999999999999999",
             "LiveConversation: CAPTURE reason=\"quiet\"",
@@ -86,6 +106,22 @@ class LiveObserverChecks(unittest.TestCase):
                 parse_live_line(line)
             self.assertNotIn("private_phrase", str(error.exception))
             self.assertNotIn("private.example", str(error.exception))
+
+    def test_barge_in_metadata_preserves_interrupted_turn_and_bounds(self):
+        events = LiveLines().feed(
+            "LiveConversation: BARGE_IN turn=9 accepted=1 next_turn=10 request=536870913 limit=0\n"
+            "LiveConversation: BARGE_IN turn=9 server_interrupted=1\n"
+            "LiveConversation: TURN turn=9 audio_bytes=96000 played_samples=4800 interrupted=1\n"
+            "LiveConversation: RESULT ok=1 reason=idle_timeout turns=12 interrupted_turns=9\n"
+            "LiveConversation: BARGE_IN turn=10 armed=0 reason=unavailable\n")
+        self.assertEqual(events[0]["fields"]["next_turn"], 10)
+        self.assertEqual(events[2]["fields"]["interrupted"], 1)
+        self.assertEqual(events[3]["fields"]["interrupted_turns"], 9)
+        for fields in ("next_turn=4294967296", "server_interrupted=2", "armed=2", "transcript=private_phrase"):
+            with self.subTest(fields=fields), self.assertRaises(CheckFailure):
+                parse_live_line("LiveConversation: BARGE_IN turn=1 " + fields)
+        with self.assertRaises(CheckFailure):
+            parse_live_line("LiveConversation: RESULT interrupted_turns=4294967296")
 
     def test_partial_or_complete_oversized_lines_are_bounded(self):
         for trace in ["x" * 4097, "x" * 4097 + "\n"]:

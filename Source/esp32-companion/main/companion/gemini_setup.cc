@@ -29,7 +29,6 @@ static_assert(CONFIG_WS_BUFFER_SIZE >= companion_gemini::kPathCapacity + 1024,
 
 namespace {
 constexpr char kTag[] = "CompanionGemini";
-constexpr char kHost[] = "generativelanguage.googleapis.com";
 constexpr int kTransportTimeoutMs = 8000;
 
 struct PrivateBuffer {
@@ -62,7 +61,7 @@ int Send(esp_transport_handle_t ws, unsigned opcode, char* data, std::size_t siz
         data, static_cast<int>(size), timeout_ms);
 }
 
-CompanionGeminiSetup::Result VerifyConnection(std::string_view temporary, CompanionGeminiVoice::Reply* reply = nullptr,
+CompanionGeminiSetup::Result VerifyConnection(std::string_view temporary, companion_session::Endpoint endpoint, CompanionGeminiVoice::Reply* reply = nullptr,
         [[maybe_unused]] companion_question::Pcm* input = nullptr) {
     CompanionGeminiSetup::Result result;
 #if CONFIG_COMPANION_GEMINI_QUESTION_PROBE
@@ -80,14 +79,15 @@ CompanionGeminiSetup::Result VerifyConnection(std::string_view temporary, Compan
     Scratch scratch;
     if (!path.data || !message.data) { result.reason = "allocation_failed"; return result; }
     std::size_t path_size = 0;
-    if (!companion_gemini::EncodePath(temporary, path.data, path.capacity, path_size)) {
+    if (!companion_gemini::EncodePath(temporary, path.data, path.capacity, path_size, endpoint)) {
         result.reason = "invalid_temporary_credential"; return result;
     }
     Transport transport;
     transport.tls = esp_transport_ssl_init();
     if (!transport.tls) { result.reason = "tls_init_failed"; return result; }
     esp_transport_ssl_crt_bundle_attach(transport.tls, esp_crt_bundle_attach);
-    esp_transport_ssl_set_common_name(transport.tls, kHost);
+    const auto host = companion_session::Host(endpoint);
+    esp_transport_ssl_set_common_name(transport.tls, host);
     transport.ws = esp_transport_ws_init(transport.tls);
     if (!transport.ws) { result.reason = "websocket_init_failed"; return result; }
     esp_transport_ws_config_t config{};
@@ -98,7 +98,7 @@ CompanionGeminiSetup::Result VerifyConnection(std::string_view temporary, Compan
         result.reason = "websocket_config_failed"; return result;
     }
     ESP_LOGI(kTag, "CONNECT_BEGIN no_question=%d no_audio_upload=%d", reply ? 0 : 1, input ? 0 : 1);
-    const int connected = esp_transport_connect(transport.ws, kHost, 443, kTransportTimeoutMs);
+    const int connected = esp_transport_connect(transport.ws, host, 443, kTransportTimeoutMs);
     result.upgrade_http = esp_transport_ws_get_upgrade_request_status(transport.ws);
     // The transport reports redirect statuses as positive connect results.
     // Accept only a verified 101; never follow its redirection URI.
@@ -281,25 +281,26 @@ void Initialize() {
     // CMake compiles transport logs out; disable this tag at runtime as well.
     esp_log_level_set("transport_ws", ESP_LOG_NONE);
 }
-Result Verify(std::string_view temporary) {
+Result Verify(std::string_view temporary, companion_session::Endpoint endpoint) {
     const auto started = esp_timer_get_time();
-    auto result = VerifyConnection(temporary);
+    auto result = VerifyConnection(temporary, endpoint);
     // All transports and owned private buffers have already been released.
     result.elapsed_ms = static_cast<uint32_t>((esp_timer_get_time() - started) / 1000);
     return result;
 }
 #if CONFIG_COMPANION_GEMINI_VOICE_PROBE
-Result ReceiveGreeting(std::string_view temporary, CompanionGeminiVoice::Reply& reply) {
+Result ReceiveGreeting(std::string_view temporary, CompanionGeminiVoice::Reply& reply, companion_session::Endpoint endpoint) {
     const auto started = esp_timer_get_time();
-    auto result = VerifyConnection(temporary, &reply);
+    auto result = VerifyConnection(temporary, endpoint, &reply);
     result.elapsed_ms = static_cast<uint32_t>((esp_timer_get_time() - started) / 1000);
     return result;
 }
 #endif
 #if CONFIG_COMPANION_GEMINI_QUESTION_PROBE
-Result ReceiveQuestion(std::string_view temporary, CompanionGeminiVoice::Reply& reply, companion_question::Pcm& input) {
+Result ReceiveQuestion(std::string_view temporary, CompanionGeminiVoice::Reply& reply, companion_question::Pcm& input,
+                       companion_session::Endpoint endpoint) {
     const auto started = esp_timer_get_time();
-    auto result = VerifyConnection(temporary, &reply, &input);
+    auto result = VerifyConnection(temporary, endpoint, &reply, &input);
     input.Clear();  // Every connect/setup/send/read/cancel exit releases the question.
     result.elapsed_ms = static_cast<uint32_t>((esp_timer_get_time() - started) / 1000);
     return result;

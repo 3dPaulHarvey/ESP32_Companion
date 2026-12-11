@@ -19,6 +19,7 @@
 #include "companion/live_session_policy.h"
 #if COMPANION_QUESTION_FIXTURE
 #include "companion/question_fixture.h"
+#include "companion/barge_in_fixture.h"
 #endif
 #endif
 #include <cstring>
@@ -246,13 +247,15 @@ const char* WifiEventName(WifiEvent event) {
     uint32_t live_cleanup_id = 0;
     std::shared_ptr<companion_question::QuestionStream> live_capture;
     auto live_reported_stage = CompanionSessionProbe::VoiceStage::Idle;
+    unsigned live_reported_turn = 0;
 #if COMPANION_QUESTION_FIXTURE
     bool live_fixture_mode = false;
+    bool barge_fixture_active = false;
     unsigned live_fixture_input = 0;
 #endif
     const char* idle_status = nullptr;
     ESP_LOGI("Standalone", "FEATURE version=1 boot_wifi=1 auto_wake=%d max_turns=2 pc_heartbeat=0 control_lease_ms=10000 failure_cooldown_ms=30000", kAutomaticWake);
-    ESP_LOGI("LiveConversation", "FEATURE version=1 enabled=%d auto_wake=%d boot_requests=0 stream_input=1 stream_output=1 max_turns=8 quiet_ms=4000 silence_ms=600 max_capture_ms=10000 idle_ms=30000 session_ms=120000 pcm_shift=15 wake_shift=12 input_rate=16000 output_rate=24000",
+    ESP_LOGI("LiveConversation", "FEATURE version=1 enabled=%d auto_wake=%d boot_requests=0 stream_input=1 stream_output=1 max_turns=0 quiet_ms=10000 silence_ms=600 max_capture_ms=10000 idle_ms=30000 session_ms=240000 pcm_shift=15 wake_shift=12 input_rate=16000 output_rate=24000",
         kAutomaticWake, kAutomaticWake);
 #endif
     bool manual_voice_active = false;
@@ -503,6 +506,7 @@ const char* WifiEventName(WifiEvent event) {
         live_ui_active = manual_voice_active = true;
         manual_question_active = manual_voice_speaking = false;
         live_reported_stage = CompanionSessionProbe::VoiceStage::Idle;
+        live_reported_turn = 0;
         SetFace(display, FaceState::Listening, "live/microphone-warmup", "LISTENING");
         return true;
     };
@@ -619,6 +623,19 @@ const char* WifiEventName(WifiEvent event) {
         } else
 #endif
 #if CONFIG_COMPANION_STANDALONE
+#if COMPANION_QUESTION_FIXTURE
+        if (barge_fixture_active) {
+            if (!BargeInFixtureBusy()) {
+                barge_fixture_active = false;
+                manual_voice_active = manual_voice_speaking = false;
+                CompanionSessionProbe::SetCalibrationGuard(false);
+                handled_wakes = wake_count.load(std::memory_order_relaxed);
+                SetFace(display, FaceState::Idle, "barge-fixture/ready", "READY");
+                arm_wake();
+                ESP_LOGI("BargeInFixture", "READY wake_armed=%d", wake_armed);
+            }
+        } else
+#endif
         if (live_ui_active) {
             auto stage = CompanionSessionProbe::GetVoiceStage();
             if (live_capture && live_capture->recording_started_us.load(std::memory_order_acquire) &&
@@ -645,13 +662,29 @@ const char* WifiEventName(WifiEvent event) {
                 if (!begin_live_capture(false)) CompanionSessionProbe::CancelQuestion();
                 stage = CompanionSessionProbe::GetVoiceStage();
             }
-            if (stage != live_reported_stage) {
+            const auto live_turn = CompanionSessionProbe::ConversationTurn();
+            if (stage != live_reported_stage || live_turn != live_reported_turn) {
                 live_reported_stage = stage;
+                live_reported_turn = live_turn;
                 manual_voice_speaking = stage == CompanionSessionProbe::VoiceStage::Speaking;
                 if (stage == CompanionSessionProbe::VoiceStage::Speaking) {
                     SetFace(display, FaceState::Speaking, "live/speaking", "SPEAKING");
                     ESP_LOGI("LiveConversation", "UI state=SPEAKING turn=%u request=%lu warm=0 mono_us=%s",
                         CompanionSessionProbe::ConversationTurn(), static_cast<unsigned long>(live_capture ? live_capture->request() : 0), companion_log::Decimal(esp_timer_get_time()).data());
+                } else if (stage == CompanionSessionProbe::VoiceStage::LiveListening) {
+                    // Barge-in capture belongs to the audio/session owner. The
+                    // UI may still hold the preceding, finished normal capture.
+                    const bool current_capture = live_capture && !live_capture->finished.load(std::memory_order_acquire);
+                    const bool recording = !current_capture || live_capture->recording_started_us.load(std::memory_order_acquire);
+                    SetFace(display, FaceState::Listening, "live/listening", recording ? "ASK NOW" : "LISTENING");
+                    ESP_LOGI("LiveConversation", "UI state=%s turn=%u request=%lu warm=0 mono_us=%s",
+                        recording ? "ASK_NOW" : "LISTENING", live_turn,
+                        static_cast<unsigned long>(current_capture ? live_capture->request() : 0),
+                        companion_log::Decimal(esp_timer_get_time()).data());
+                } else if (stage == CompanionSessionProbe::VoiceStage::Connecting) {
+                    SetFace(display, FaceState::Idle, "live/connecting", "CONNECTING");
+                    ESP_LOGI("LiveConversation", "UI state=CONNECTING turn=%u request=0 warm=0 mono_us=%s",
+                        live_turn, companion_log::Decimal(esp_timer_get_time()).data());
                 } else if (stage == CompanionSessionProbe::VoiceStage::WarmIdle) {
                     if (live_capture) { audio.ReleaseQuestionStream(live_capture->request()); live_capture.reset(); }
                     audio.EnableWakeWordDetection(true); wake_armed = true;
@@ -829,6 +862,15 @@ const char* WifiEventName(WifiEvent event) {
 
         char command = 0;
         if (read(STDIN_FILENO, &command, 1) == 1) {
+#if CONFIG_COMPANION_STANDALONE && COMPANION_QUESTION_FIXTURE
+            if (barge_fixture_active && command != 's' && command != '=') {
+                if (command == 'x') CancelBargeInFixture();
+                else if (command != '\n' && command != '\r' && command != ' ')
+                    ESP_LOGW("BargeInFixture", "REJECTED reason=busy");
+                vTaskDelay(pdMS_TO_TICKS(1));
+                continue;
+            }
+#endif
 #if CONFIG_COMPANION_SESSION_PROBE
             if (CompanionSessionProbe::HandleSerialByte(command, now)) {
                 vTaskDelay(pdMS_TO_TICKS(1));
@@ -837,6 +879,21 @@ const char* WifiEventName(WifiEvent event) {
 #endif
             switch (command) {
 #if CONFIG_COMPANION_STANDALONE && COMPANION_QUESTION_FIXTURE
+                case 'B':
+                    if (!manual_voice_active && !calibration_lease.held() && !capture_request_pending && !face_step &&
+                        !live_cleanup_id && cycle.state() == LocalCompanionState::Idle &&
+                        !CompanionSessionProbe::IsBusy() && audio.IsIdle()) {
+                        audio.EnableWakeWordDetection(false); wake_armed = false;
+                        CompanionSessionProbe::SetCalibrationGuard(true);
+                        if (StartBargeInFixture() || BargeInFixtureBusy()) {
+                            barge_fixture_active = manual_voice_active = manual_voice_speaking = true;
+                            SetFace(display, FaceState::Speaking, "barge-fixture/speaking", "LOCAL TEST");
+                        } else {
+                            CompanionSessionProbe::SetCalibrationGuard(false);
+                            arm_wake();
+                        }
+                    } else ESP_LOGW("BargeInFixture", "REJECTED reason=busy");
+                    break;
                 case 'F':
                     if (live_ui_active && CompanionSessionProbe::GetVoiceStage() == CompanionSessionProbe::VoiceStage::WarmIdle) {
                         if (begin_live_capture(false)) ESP_LOGI("LiveConversation", "LIVE_FIXTURE_BEGIN reused=1 microphone=0");

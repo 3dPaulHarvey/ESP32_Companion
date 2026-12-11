@@ -44,6 +44,9 @@ public:
     std::atomic<std::size_t> available_samples{0};
     std::atomic<bool> finished{false}, cancelled{false}, speech_started{false};
     std::atomic<std::int64_t> recording_started_us{0}, speech_end_us{0};
+    // Set before publishing a normal follow-up/warm-wake capture to the
+    // network owner. Zero is used by fresh sessions and barge-in producers.
+    std::atomic<std::int64_t> submitted_us{0};
     // Read only after acquiring finished=true; no audio or transcript is logged.
     Result result{};
 

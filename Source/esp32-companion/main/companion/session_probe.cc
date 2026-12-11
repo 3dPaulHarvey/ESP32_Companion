@@ -1,5 +1,6 @@
 #include "session_probe.h"
 #include "session_policy.h"
+#include "numeric_log.h"
 #if CONFIG_COMPANION_GEMINI_SETUP_PROBE
 #include "gemini_setup.h"
 #endif
@@ -343,8 +344,8 @@ Result Perform(Kind kind, [[maybe_unused]] std::uint32_t capture_id) {
 #if CONFIG_COMPANION_FOLLOWUP
     if (result.ok && IsConversation(kind)) {
         if (result.metadata.start_in_seconds < 20) { result.ok = false; result.reason = "session_window_too_short"; return result; }
-        if (IsLiveConversation(kind)) result.conversation = CompanionConversation::RunLive(temporary, capture_id, IsLiveFixture(kind));
-        else result.conversation = CompanionConversation::Run(temporary, *question, kind == Kind::ConversationFixture);
+        if (IsLiveConversation(kind)) result.conversation = CompanionConversation::RunLive(temporary, capture_id, IsLiveFixture(kind), result.metadata.endpoint);
+        else result.conversation = CompanionConversation::Run(temporary, *question, kind == Kind::ConversationFixture, result.metadata.endpoint);
         result.ok = result.conversation.ok; result.reason = result.conversation.reason;
         result.gemini = result.conversation.connection;
         return result;
@@ -353,7 +354,7 @@ Result Perform(Kind kind, [[maybe_unused]] std::uint32_t capture_id) {
 #if CONFIG_COMPANION_GEMINI_SETUP_PROBE
     if (result.ok && kind == Kind::Gemini) {
         if (result.metadata.start_in_seconds < 20) { result.ok = false; result.reason = "session_window_too_short"; return result; }
-        result.gemini = CompanionGeminiSetup::Verify(temporary);
+        result.gemini = CompanionGeminiSetup::Verify(temporary, result.metadata.endpoint);
         result.ok = result.gemini.ok;
         result.reason = result.gemini.reason;
     }
@@ -364,12 +365,12 @@ Result Perform(Kind kind, [[maybe_unused]] std::uint32_t capture_id) {
         if (IsQuestion(kind) && question_cancelled.load()) { result.ok = false; result.reason = "cancelled"; return result; }
 #endif
         if (result.metadata.start_in_seconds < 20) { result.ok = false; result.reason = "session_window_too_short"; return result; }
-        CompanionGeminiVoice::Reply reply;
+        CompanionGeminiVoice::Reply reply(result.metadata.endpoint);
 #if CONFIG_COMPANION_GEMINI_QUESTION_PROBE
-        if (IsQuestion(kind)) result.gemini = CompanionGeminiSetup::ReceiveQuestion(temporary, reply, *question);
+        if (IsQuestion(kind)) result.gemini = CompanionGeminiSetup::ReceiveQuestion(temporary, reply, *question, result.metadata.endpoint);
         else
 #endif
-        result.gemini = CompanionGeminiSetup::ReceiveGreeting(temporary, reply);
+        result.gemini = CompanionGeminiSetup::ReceiveGreeting(temporary, reply, result.metadata.endpoint);
         result.ok = result.gemini.ok;
         result.reason = result.gemini.reason;
         result.audio = reply.state;
@@ -479,18 +480,18 @@ bool Request(Kind kind, [[maybe_unused]] std::uint32_t capture_id = 0
         if (IsConversation(kind)) {
             const auto& c = result.conversation;
             const char* tag = IsLiveConversation(kind) ? "LiveConversation" : "CompanionConversation";
-            for (unsigned i = 0; i < c.turns.size(); ++i) {
+            for (unsigned i = 0; !IsLiveConversation(kind) && i < c.turns.size(); ++i) {
                 const auto& t = c.turns[i];
                 if (t.upload_ms || t.input_chunks) ESP_LOGI(tag, "UPLOAD_HEALTH turn=%u bytes=%u chunks=%u ended=%d upload_ms=%u max_send_ms=%u slow_sends=%u",
-                    i + 1, t.input_bytes, t.input_chunks, t.input_ended, t.upload_ms, t.max_send_ms, t.slow_sends);
+                    t.number, t.input_bytes, t.input_chunks, t.input_ended, t.upload_ms, t.max_send_ms, t.slow_sends);
             }
             ESP_LOGI(tag, "CLEANUP reason=%s", c.cleanup_reason);
             ESP_LOGI(tag, "WRITE_STATS calls=%u waits=%u partials=%u question_retries=0", c.write_calls, c.write_waits, c.short_writes);
-            ESP_LOGI(tag, "RESULT ok=%d http=%d reason=%s upgrade_http=%d setup_ack=%d close_sent=%d close_ack=%d close_code=%u turns=%u followup_captures=%u quiet_discards=%u elapsed_ms=%lu cleanup=1 same_connection=1 fixture=%d",
+            ESP_LOGI(tag, "RESULT ok=%d http=%d reason=%s upgrade_http=%d setup_ack=%d close_sent=%d close_ack=%d close_code=%u turns=%u followup_captures=%u quiet_discards=%u elapsed_ms=%lu cleanup=1 same_connection=1 fixture=%d interrupted_turns=%u",
                 result.ok, result.http_status, result.reason, c.connection.upgrade_http, c.connection.setup_ack,
                 c.connection.close_sent, c.connection.close_ack, c.connection.close_code, c.completed_turns,
                 c.followup_captures, c.quiet_discards, static_cast<unsigned long>((esp_timer_get_time() - started) / 1000),
-                kind == Kind::ConversationFixture || IsLiveFixture(kind));
+                kind == Kind::ConversationFixture || IsLiveFixture(kind), c.interrupted_turns);
             conversation_active.store(false);
             live_conversation_active.store(false);
             const auto abandoned_live = live_capture_id.exchange(0);
@@ -557,10 +558,13 @@ bool LiveConversationActive() { return live_conversation_active.load(); }
 bool SubmitLiveCapture(std::uint32_t capture_id) {
     if (!capture_id || !live_conversation_active.load() || !conversation_active.load() || question_cancelled.load() ||
         !WifiManager::GetInstance().IsConnected()) return false;
+    auto capture = AudioService::GetInstance().GetQuestionStream(capture_id);
+    if (!capture) return false;
     auto stage = voice_stage.load();
     if (stage != VoiceStage::WarmIdle && stage != VoiceStage::FollowupRequested) return false;
     const auto previous_stage = stage;
     if (!voice_stage.compare_exchange_strong(stage, VoiceStage::LiveListening)) return false;
+    capture->submitted_us.store(esp_timer_get_time(), std::memory_order_release);
     std::uint32_t empty = 0;
     if (live_capture_id.compare_exchange_strong(empty, capture_id)) {
         if (live_conversation_active.load() && conversation_active.load() && !question_cancelled.load()) return true;
@@ -672,11 +676,10 @@ void PrintStatus() {
 #if CONFIG_COMPANION_STANDALONE
     LastConversation last;
     { std::lock_guard<std::mutex> lock(last_conversation_mutex); last = last_conversation; }
-    unsigned input_bytes = 0, played = 0;
-    for (const auto& turn : last.result.turns) { input_bytes += turn.input_bytes; played += turn.played_samples; }
-    ESP_LOGI("Standalone", "LAST_CONVERSATION valid=%d job=%u ok=%d http=%d reason=%s turns=%u quiet_discards=%u input_bytes=%u played_samples=%u close_ack=%d close_code=%u fixture=%d owner=%s",
+    ESP_LOGI("Standalone", "LAST_CONVERSATION valid=%d job=%u ok=%d http=%d reason=%s turns=%u quiet_discards=%u input_bytes=%s played_samples=%s close_ack=%d close_code=%u fixture=%d owner=%s",
         last.valid, last.job, last.result.ok, last.http, last.result.reason, last.result.completed_turns,
-        last.result.quiet_discards, input_bytes, played, last.result.connection.close_ack, last.result.connection.close_code, last.fixture,
+        last.result.quiet_discards, companion_log::Decimal(last.result.input_bytes).data(), companion_log::Decimal(last.result.played_samples).data(),
+        last.result.connection.close_ack, last.result.connection.close_code, last.fixture,
         last.pc_owner ? "desktop" : "standalone");
 #endif
 }

@@ -6,6 +6,7 @@
 namespace companion_voice {
 inline constexpr std::size_t kMessageLimit = 65536;
 inline constexpr std::size_t kAudioLimit = 24000 * 2 * 10;
+inline constexpr std::size_t kBridgeAudioLimit = 24000 * 2 * 20;
 inline constexpr char kGreeting[] = "{\"clientContent\":{\"turns\":[{\"role\":\"user\",\"parts\":[{\"text\":\"In one short sentence, say hello and tell me you are ready to chat.\"}]}],\"turnComplete\":true}}";
 
 constexpr int Base64Digit(char c) {
@@ -14,11 +15,11 @@ constexpr int Base64Digit(char c) {
     if (c >= '0' && c <= '9') return c - '0' + 52;
     return c == '+' ? 62 : c == '/' ? 63 : -1;
 }
-constexpr bool DecodePcm(std::string_view encoded, std::uint8_t* target, std::size_t capacity, std::size_t& written) {
-    written = 0;
-    if (!target || encoded.empty() || encoded.size() % 4) return false;
+constexpr bool ValidatePcm(std::string_view encoded, std::size_t capacity, std::size_t& decoded) {
+    decoded = 0;
+    if (encoded.empty() || encoded.size() % 4) return false;
     const auto padding = (encoded.back() == '=' ? 1 : 0) + (encoded[encoded.size() - 2] == '=' ? 1 : 0);
-    const auto decoded = encoded.size() / 4 * 3 - padding;
+    decoded = encoded.size() / 4 * 3 - padding;
     if (!decoded || decoded % 2 || decoded > capacity) return false;
     for (std::size_t i = 0; i < encoded.size(); i += 4) {
         const bool last = i + 4 == encoded.size();
@@ -29,6 +30,12 @@ constexpr bool DecodePcm(std::string_view encoded, std::uint8_t* target, std::si
             (encoded[i + 2] == '=' && encoded[i + 3] != '=') ||
             (last && ((padding == 2 && (b & 15)) || (padding == 1 && (c & 3))))) return false;
     }
+    return true;
+}
+constexpr bool DecodePcm(std::string_view encoded, std::uint8_t* target, std::size_t capacity, std::size_t& written) {
+    written = 0;
+    std::size_t decoded = 0;
+    if (!target || !ValidatePcm(encoded, capacity, decoded)) return false;
     for (std::size_t i = 0; i < encoded.size(); i += 4) {
         const unsigned a = Base64Digit(encoded[i]), b = Base64Digit(encoded[i + 1]);
         const unsigned c = encoded[i + 2] == '=' ? 0 : Base64Digit(encoded[i + 2]);
@@ -44,14 +51,16 @@ struct AudioState {
     std::size_t bytes = 0;
     unsigned chunks = 0, peak = 0, clipped = 0;
     std::uint64_t squares = 0;
-    bool generation_complete = false, turn_complete = false, go_away = false;
+    bool generation_complete = false, turn_complete = false, go_away = false, interrupted = false;
 };
 
 constexpr bool Consume(const JsonDocument& json, std::uint8_t* pcm, std::size_t capacity,
-                       AudioState& state, const char*& reason, bool input_mode = false, bool live_mode = false) {
+                       AudioState& state, const char*& reason, bool input_mode = false, bool live_mode = false,
+                       std::size_t audio_limit = kAudioLimit) {
     using Type = JsonDocument::Type;
     constexpr auto missing = JsonDocument::kMissing;
     if (!pcm) { reason = "allocation_failed"; return false; }
+    if (audio_limit != kAudioLimit && audio_limit != kBridgeAudioLimit) { reason = "invalid_audio_limit"; return false; }
     for (std::uint16_t key = 1; key < json[0].next; key = json[key + 1].next) {
         if (json[key].value != "serverContent" && json[key].value != "usageMetadata" &&
             json[key].value != "sessionResumptionUpdate" && json[key].value != "voiceActivity" &&
@@ -75,7 +84,10 @@ constexpr bool Consume(const JsonDocument& json, std::uint8_t* pcm, std::size_t 
         }
     }
     const auto interrupted = json.Find(content, "interrupted");
-    if (interrupted != missing && json[interrupted].type == Type::True) { reason = "turn_interrupted"; return false; }
+    if (interrupted != missing && json[interrupted].type == Type::True) {
+        if (!live_mode) { reason = "turn_interrupted"; return false; }
+        state.interrupted = true;
+    }
     const auto transcription = json.Find(content, "inputTranscription");
     if (transcription != missing) {
         if (!input_mode) { reason = "unexpected_input_transcription"; return false; }
@@ -92,7 +104,7 @@ constexpr bool Consume(const JsonDocument& json, std::uint8_t* pcm, std::size_t 
     if (model != missing) {
         // generationComplete freezes the bounded PCM buffer for playback.
         // Metadata and turnComplete can still follow while the speaker runs.
-        if (state.generation_complete) { reason = "content_after_generation"; return false; }
+        if (state.generation_complete && !state.interrupted) { reason = "content_after_generation"; return false; }
         if (json[model].type != Type::Object) { reason = "invalid_model_turn"; return false; }
         const auto role = json.Find(model, "role");
         if (role != missing && (json[role].type != Type::String || json[role].value != "model" || json[role].escaped)) {
@@ -109,10 +121,19 @@ constexpr bool Consume(const JsonDocument& json, std::uint8_t* pcm, std::size_t 
                 json[mime].value != "audio/pcm;rate=24000" || json[data].type != Type::String || json[data].escaped) {
                 reason = "invalid_audio_format"; return false;
             }
-            if (state.bytes > capacity || state.bytes > kAudioLimit) { reason = "audio_limit"; return false; }
+            // Audio accompanying or following the interruption still belongs
+            // to the old turn. Validate it, but never append it to playable PCM.
+            if (state.interrupted) {
+                std::size_t discarded = 0;
+                if (!ValidatePcm(json[data].value, audio_limit, discarded)) {
+                    reason = "invalid_or_excessive_pcm"; return false;
+                }
+                continue;
+            }
+            if (state.bytes > capacity || state.bytes > audio_limit) { reason = "audio_limit"; return false; }
             std::size_t decoded = 0;
             if (!DecodePcm(json[data].value, pcm + state.bytes,
-                    capacity - state.bytes < kAudioLimit - state.bytes ? capacity - state.bytes : kAudioLimit - state.bytes, decoded)) {
+                    capacity - state.bytes < audio_limit - state.bytes ? capacity - state.bytes : audio_limit - state.bytes, decoded)) {
                 reason = "invalid_or_excessive_pcm"; return false;
             }
             for (std::size_t i = state.bytes; i < state.bytes + decoded; i += 2) {
@@ -130,7 +151,7 @@ constexpr bool Consume(const JsonDocument& json, std::uint8_t* pcm, std::size_t 
     if (generated != missing && json[generated].type == Type::True) state.generation_complete = true;
     const auto complete = json.Find(content, "turnComplete");
     if (complete != missing && json[complete].type == Type::True) {
-        if (!state.bytes) { reason = "empty_audio_turn"; return false; }
+        if (!state.bytes && !state.interrupted) { reason = "empty_audio_turn"; return false; }
         state.turn_complete = true;
     }
     return true;

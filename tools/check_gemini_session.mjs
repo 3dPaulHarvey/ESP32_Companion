@@ -1,5 +1,5 @@
 // The real API key stays in Cloudflare. This script holds only the device
-// credential and the short-lived Gemini token, and logs neither one.
+// credential and a short-lived Gemini token or voice ticket, and logs neither.
 import { readFile, mkdir, writeFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 import { createHash } from "node:crypto";
@@ -8,6 +8,7 @@ import { pathToFileURL } from "node:url";
 const hostedBase = "https://esp32-companion-control.stiener.workers.dev";
 const model = "models/gemini-3.8-live";
 const websocketUrl = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained";
+const voiceBridgeWebsocketUrl = "wss://esp32-companion-control.stiener.workers.dev/device/voice";
 const root = new URL("../", import.meta.url);
 const checks = [];
 class CheckFailure extends Error {}
@@ -110,10 +111,37 @@ function expectRejection(result, status, error) {
   }
 }
 
-export async function connect(token, { speak = false, fixture = null } = {}, runtime = {}) {
-  // Gemini's constrained WebSocket protocol requires the ephemeral credential
-  // as access_token. Construct the URL only in memory; never print it/errors.
-  const url = new URL(websocketUrl);
+function validateConnection(token, endpoint) {
+  if (endpoint !== websocketUrl && endpoint !== voiceBridgeWebsocketUrl) {
+    throw new CheckFailure("The session WebSocket endpoint is not approved.");
+  }
+  if (typeof token !== "string" || token.length < 16 || token.length > 8192 || !/^[\x21-\x7e]+$/.test(token) ||
+      (endpoint === voiceBridgeWebsocketUrl && !/^[0-9a-f]{64}$/.test(token))) {
+    throw new CheckFailure("The temporary session credential is invalid.");
+  }
+}
+
+export function validateSession(payload, now = Date.now()) {
+  const fields = ["token", "model", "expires_at", "new_session_expires_at", "websocket_url"].sort();
+  if (!payload || JSON.stringify(Object.keys(payload).sort()) !== JSON.stringify(fields) || payload.model !== model) {
+    throw new CheckFailure("The temporary-token response does not match the expected contract.");
+  }
+  validateConnection(payload.token, payload.websocket_url);
+  const remaining = Date.parse(payload.expires_at) - now;
+  const newRemaining = Date.parse(payload.new_session_expires_at) - now;
+  if (typeof payload.expires_at !== "string" || typeof payload.new_session_expires_at !== "string" ||
+      !Number.isFinite(remaining) || !Number.isFinite(newRemaining) ||
+      remaining <= 0 || remaining > 305000 || newRemaining <= 0 || newRemaining > 65000 ||
+      Date.parse(payload.expires_at) - Date.parse(payload.new_session_expires_at) !== 240000) {
+    throw new CheckFailure("The temporary-token expiry window is invalid or elapsed.");
+  }
+}
+
+export async function connect(token, { speak = false, fixture = null, endpoint = websocketUrl } = {}, runtime = {}) {
+  validateConnection(token, endpoint);
+  // Both approved protocols require the temporary credential as access_token.
+  // Construct the URL only in memory; never print it or native errors.
+  const url = new URL(endpoint);
   url.searchParams.set("access_token", token);
   const expectReply = speak || Boolean(fixture);
   const Socket = runtime.WebSocket || WebSocket;
@@ -261,37 +289,27 @@ async function main() {
   }
   const { response, payload } = await request(base, "POST", credential);
   if (response.status !== 200) {
-    const allowedErrors = ["rate_limited", "provider_rate_limited", "provider_unavailable", "provider_timeout", "service_unavailable"];
+    const allowedErrors = ["rate_limited", "provider_rate_limited", "provider_unavailable", "provider_timeout", "service_unavailable",
+      "voice_bridge_unavailable", "voice_bridge_timeout"];
     const code = allowedErrors.includes(payload?.error) ? payload.error : "unexpected_response";
     const upstream = response.headers.get("x-companion-provider-status");
     const safeStatus = /^\d{3}$/.test(upstream || "") ? ` Google HTTP ${upstream}.` : "";
     throw new CheckFailure(`Session issuance returned HTTP ${response.status} (${code}).${safeStatus}`);
   }
-  const fields = ["token", "model", "expires_at", "new_session_expires_at", "websocket_url"].sort();
-  if (!payload || JSON.stringify(Object.keys(payload).sort()) !== JSON.stringify(fields) ||
-      typeof payload.token !== "string" || payload.token.length < 16 || payload.token.length > 8192 ||
-      !/^[\x21-\x7e]+$/.test(payload.token) || payload.model !== model || payload.websocket_url !== websocketUrl) {
-    throw new CheckFailure("The temporary-token response does not match the expected contract.");
-  }
-  const remaining = Date.parse(payload.expires_at) - Date.now();
-  const newRemaining = Date.parse(payload.new_session_expires_at) - Date.now();
-  if (!Number.isFinite(remaining) || !Number.isFinite(newRemaining) ||
-      remaining <= 0 || remaining > 305000 || newRemaining <= 0 || newRemaining > 65000 ||
-      Date.parse(payload.expires_at) - Date.parse(payload.new_session_expires_at) !== 240000) {
-    throw new CheckFailure("The temporary-token expiry window is invalid or elapsed.");
-  }
-  pass("temporary token issued with expected model and expiry", { status: 200, model });
+  validateSession(payload);
+  const voice = payload.websocket_url === voiceBridgeWebsocketUrl ? "raw_xtts_clone" : "gemini_native";
+  pass("temporary session issued with expected model and expiry", { status: 200, model, voice });
   let answer;
   if (values.connect || values.speak || fixture) {
-    answer = await connect(payload.token, { speak: values.speak, fixture });
-    pass("Gemini accepted the constrained WebSocket setup", { microphone_audio_sent: false, prompt_sent: values.speak });
+    answer = await connect(payload.token, { speak: values.speak, fixture, endpoint: payload.websocket_url });
+    pass("live service accepted the constrained WebSocket setup", { microphone_audio_sent: false, prompt_sent: values.speak, voice });
   }
   payload.token = undefined;
   const folder = new URL("logs/", root);
   await mkdir(folder, { recursive: true });
   if (values.speak || fixture) {
     await writeFile(new URL(`${values.name}.wav`, folder), wavFile(answer.pcm));
-    pass("one bounded Gemini spoken reply saved", { bytes: answer.pcm.length, sample_rate: 24000, channels: 1, sample_bits: 16, seconds: answer.pcm.length / 48000 });
+    pass("one bounded spoken reply saved", { voice, bytes: answer.pcm.length, sample_rate: 24000, channels: 1, sample_bits: 16, seconds: answer.pcm.length / 48000 });
   }
   if (fixture) {
     await writeFile(new URL(`${values.name}.transcript.txt`, folder), answer.transcript + "\n");

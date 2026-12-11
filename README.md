@@ -1,8 +1,8 @@
 # ESP32 Companion
 
-A standalone voice companion for one fixed XIAO ESP32-S3: local **Hi, E-S-P** wake detection, a 16 kHz I2S microphone, a 24 kHz speaker, and an animated SSD1306 OLED face. Saved Wi-Fi starts at boot. Our Cloudflare Worker authenticates the device and issues temporary Gemini credentials; the ESP32 exchanges bounded PCM directly with Gemini.
+A standalone voice companion for one fixed XIAO ESP32-S3: local **Hi, E-S-P** wake detection, a 16 kHz I2S microphone, a 24 kHz speaker, and an animated SSD1306 OLED face. Saved Wi-Fi starts at boot. Our Cloudflare Worker authenticates the device and configures Gemini Live sessions. In the currently deployed cloned-voice mode, audio travels through the Worker and a Cloudflare Tunnel to the Windows voice bridge. Gemini handles conversation and the private character instruction; local XTTS v2 generates speech from private reference recordings. Direct Gemini audio remains available when the bridge configuration is removed.
 
-The normal workflow connects while recording, streams accepted microphone audio and reply PCM, and ends a question after 600 ms of detected silence. It waits up to four seconds for speech, caps capture at ten seconds, and keeps a short connection ready between nearby wakes. Sessions permit eight answers, 30 seconds idle or two minutes total. Quiet is discarded locally. It works from a separate USB power supply without a PC arm or heartbeat. Capture shift remains 15; wake conversion remains 12.
+The normal workflow connects while recording, streams accepted microphone audio and reply PCM, and ends a question after 600 ms of detected silence. It waits up to ten seconds for initial or follow-up speech, then retains up to ten seconds of the accepted utterance including pre-roll. Sessions have no turn-count cap, retain a 30-second idle window, and have a four-minute local lifetime. The response timeout remains 30 seconds. Quiet is discarded locally. The robot works from a separate USB power supply without a PC arm or heartbeat; cloned-voice mode requires the Windows voice host to remain awake and signed in. Capture shift remains 15; wake conversion remains 12. Speaker output defaults to 100/100, and speech PCM no longer has the legacy half-amplitude reduction.
 
 **Platform specialization, 2026-11-19:** the upstream application, activation/OTA, MQTT, MCP and generic hardware paths have been removed. Standalone is now the default build. Local diagnostics, calibration, recovery checks and synthetic test profiles remain because they support this implementation. [Changes and validation](docs/PLATFORM_SPECIALIZATION.md).
 
@@ -15,6 +15,10 @@ Generated builds and their sdkconfig default to `%LOCALAPPDATA%/ESP32_Companion/
 - [Hardware and wiring](docs/HARDWARE.md)
 - [Standalone behavior and physical test procedure](docs/ESP32_STANDALONE.md)
 - [Response performance audit and optimization plan](docs/PERFORMANCE.md)
+- [Speech barge-in and acoustic verification](docs/BARGE_IN.md)
+- [Current voice architecture and Mermaid diagrams](docs/VOICE_ARCHITECTURE.md)
+- [Voice bridge setup, startup and recovery](docs/VOICE_BRIDGE.md)
+- [Private character configuration](docs/CHARACTER_PROFILE.md) and [voice preparation](docs/CHARACTER_VOICE.md)
 - [Microphone calibrator](docs/MICROPHONE_CALIBRATOR.md)
 - [Upload recovery and its observed limits](docs/UPLOAD_RECOVERY.md)
 - [Cloudflare Worker](docs/CLOUD_WORKER.md) and [device authentication](docs/DEVICE_AUTH.md)

@@ -13,7 +13,17 @@ constexpr bool Accept(std::string_view response, std::int64_t now = kNow, std::s
 constexpr bool ValidMetadata() {
     SessionMetadata result;
     return ValidateSession(kResponse, kNow, kCredential, result) && result.start_in_seconds == 60 &&
-        result.expires_in_seconds == 300 && result.temporary_bytes == 31;
+        result.expires_in_seconds == 300 && result.temporary_bytes == 31 && result.endpoint == Endpoint::Gemini;
+}
+constexpr bool AcceptEndpoint(std::string_view endpoint, Endpoint expected = Endpoint::VoiceBridge) {
+    std::array<char, 1024> response{};
+    const auto prefix = std::string_view(kResponse).substr(0, std::string_view(kResponse).find(kWebSocket));
+    std::size_t size = 0;
+    for (char c : prefix) response[size++] = c;
+    for (char c : endpoint) response[size++] = c;
+    response[size++] = '"'; response[size++] = '}';
+    SessionMetadata result;
+    return ValidateSession(std::string_view(response.data(), size), kNow, kCredential, result) && result.endpoint == expected;
 }
 constexpr bool RejectMutation(std::string_view needle, char replacement) {
     std::array<char, sizeof(kResponse)> changed{};
@@ -115,6 +125,15 @@ static_assert(TimestampMs("2026-01-01T00:00:00.000+00:00") == -1);
 static_assert(ValidCredential(kCredential) && !ValidCredential("short"));
 static_assert(!ValidCredential("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeF"));
 static_assert(ValidMetadata());
+static_assert(AcceptEndpoint(kWebSocket, Endpoint::Gemini));
+static_assert(AcceptEndpoint(kVoiceBridgeWebSocket));
+static_assert(!AcceptEndpoint("wss://esp32-companion-control.stiener.workers.dev.evil.test/device/voice"));
+static_assert(!AcceptEndpoint("wss://esp32-companion-control.stiener.workers.dev@evil.test/device/voice"));
+static_assert(!AcceptEndpoint("wss://esp32-companion-control.stiener.workers.dev/device/voice/"));
+static_assert(!AcceptEndpoint("wss://esp32-companion-control.stiener.workers.dev/device/voice?access_token=override"));
+static_assert(!AcceptEndpoint("ws://esp32-companion-control.stiener.workers.dev/device/voice"));
+static_assert(std::string_view(Host(Endpoint::VoiceBridge)) == "esp32-companion-control.stiener.workers.dev");
+static_assert(!Host(static_cast<Endpoint>(99)));
 static_assert(!Accept(kResponse, kNow + 60000));
 static_assert(!Accept(kResponse, kNow - 5001));
 static_assert(!Accept(kResponse, kNow, "auth_tokens/public-test-fixture"));

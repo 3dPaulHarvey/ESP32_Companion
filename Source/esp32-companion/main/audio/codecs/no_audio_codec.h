@@ -5,6 +5,10 @@
 #include <driver/gpio.h>
 #include <mutex>
 
+#if CONFIG_COMPANION_FOLLOWUP
+struct DuplexCapture;
+#endif
+
 // Separate I2S0 speaker and I2S1 microphone, both mono left-slot, 32-bit words.
 class NoAudioCodecSimplex : public AudioCodec {
 public:
@@ -19,6 +23,13 @@ public:
 #if CONFIG_COMPANION_GEMINI_VOICE_PROBE
     esp_err_t WriteDiagnosticPcm(const int16_t* data, size_t samples,
                                 size_t& written, uint32_t timeout_ms) override;
+    esp_err_t FlushPlayback() override;
+#endif
+#if CONFIG_COMPANION_FOLLOWUP
+    bool BeginDuplexCapture() override;
+    void EndDuplexCapture() override;
+    esp_err_t ReadDuplexCapture(int16_t* mic, int16_t* reference,
+                               size_t capacity, size_t& samples, uint32_t timeout_ms) override;
 #endif
 #if CONFIG_COMPANION_HARDWARE_DIAGNOSTICS
     esp_err_t ReadLocalCaptureInput(int16_t* data, size_t capacity_samples,
@@ -27,6 +38,12 @@ public:
 
 private:
     std::mutex data_if_mutex_;
+#if CONFIG_COMPANION_FOLLOWUP
+    DuplexCapture* duplex_ = nullptr;
+    portMUX_TYPE duplex_mux_ = portMUX_INITIALIZER_UNLOCKED;
+    static bool OnDuplexSent(i2s_chan_handle_t, i2s_event_data_t*, void* context);
+    static bool OnDuplexReceived(i2s_chan_handle_t, i2s_event_data_t*, void* context);
+#endif
     int Write(const int16_t* data, int samples) override;
     int Read(int16_t* dest, int samples) override;
 };

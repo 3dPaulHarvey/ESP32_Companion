@@ -1,0 +1,10 @@
+# Voice-pack-compatible TTS/transformers; install in the separate preview venv.
+# CUDA PyTorch/torchaudio are installed separately by character_voice.ps1.
+coqui-tts==0.24.2
+transformers==4.42.4
+numpy==1.26.4
+soundfile==0.13.1
+# spaCy 3.7 imports Click directly; newer Typer no longer supplies that interface.
+typer==0.12.5
+typer-slim==0.12.5
+click==8.1.8

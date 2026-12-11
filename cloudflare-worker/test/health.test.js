@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
 import { after, test } from "node:test";
-import { Miniflare, Response as MockResponse } from "miniflare";
+import { Miniflare, Response as MockResponse, WebSocketPair } from "miniflare";
 
 const config = JSON.parse(await readFile(new URL("../wrangler.jsonc", import.meta.url), "utf8"));
 const source = await readFile(new URL(`../${config.main}`, import.meta.url), "utf8");
@@ -315,6 +316,59 @@ test("one-use five-minute token locks the full REST setup and returns only appro
   assert.ok(!JSON.stringify(result).includes(fixtureKey));
 });
 
+test("a private character instruction is trimmed and locked into the audio session", async t => {
+  const instruction = "You are a fictional observatory guide.\nAnswer briefly, with dry wit.";
+  let issued;
+  const instance = sessionWorker(t, async request => {
+    issued = await request.json();
+    return MockResponse.json({ name: fixtureTemporaryToken });
+  }, { CHARACTER_SYSTEM_INSTRUCTION: { type: "json", value: `  ${instruction}\n` } });
+  const response = await instance.dispatchFetch("http://localhost/device/session?character=ignored", {
+    method: "POST", headers: authHeaders,
+    body: JSON.stringify({ systemInstruction: "Client text must not replace the character." }),
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(issued.bidiGenerateContentSetup, {
+    model: "models/gemini-3.8-live",
+    generationConfig: { responseModalities: ["AUDIO"], maxOutputTokens: 256 },
+    systemInstruction: { parts: [{ text: instruction }] },
+    outputAudioTranscription: {},
+  });
+  assert.equal(issued.fieldMask, undefined);
+  const result = await response.json();
+  assert.deepEqual(Object.keys(result).sort(), ["token", "model", "expires_at", "new_session_expires_at", "websocket_url"].sort());
+  assert.ok(!JSON.stringify(result).includes(instruction));
+});
+
+test("invalid character configuration fails closed before contacting the provider", async t => {
+  let calls = 0;
+  const provider = () => { calls++; throw new Error("Must not call provider"); };
+  for (const value of [null, 42, {}, "", " \r\n\t", "text\u0000hidden", "x".repeat(5001), "é".repeat(2501)]) {
+    const instance = sessionWorker(t, provider, { CHARACTER_SYSTEM_INSTRUCTION: { type: "json", value } });
+    await assertSessionError(await instance.dispatchFetch("http://localhost/device/session", {
+      method: "POST", headers: authHeaders,
+    }), 503, "service_unavailable");
+  }
+  assert.equal(calls, 0);
+});
+
+test("character instructions accept the 5000-byte UTF-8 boundary", async t => {
+  const instruction = "é".repeat(2500);
+  let calls = 0;
+  const instance = sessionWorker(t, async request => {
+    calls++;
+    const issued = await request.json();
+    assert.equal(issued.bidiGenerateContentSetup.systemInstruction.parts[0].text, instruction);
+    return MockResponse.json({ name: fixtureTemporaryToken });
+  }, { CHARACTER_SYSTEM_INSTRUCTION: { type: "json", value: instruction } });
+  const response = await instance.dispatchFetch("http://localhost/device/session", {
+    method: "POST", headers: authHeaders,
+  });
+  assert.equal(response.status, 200);
+  await response.arrayBuffer();
+  assert.equal(calls, 1);
+});
+
 test("session issuance and device checks share the same ten-request budget", async t => {
   let calls = 0;
   const instance = sessionWorker(t, () => {
@@ -394,4 +448,201 @@ test("an unresponsive provider times out without returning its error details", {
     method: "POST", headers: authHeaders,
   }), 504, "provider_timeout");
   assert.ok(Date.now() - started < 13000);
+});
+
+const fixtureBridgeOrigin = "https://voice-fixture.trycloudflare.com";
+const fixtureBridgeToken = "bc".repeat(32);
+const fixtureTicket = "cd".repeat(32);
+const bridgeEnv = {
+  VOICE_BRIDGE_URL: { type: "json", value: fixtureBridgeOrigin },
+  VOICE_BRIDGE_TOKEN: { type: "json", value: fixtureBridgeToken },
+};
+
+// Miniflare's dispatchFetch uses a WebSocket client for Upgrade requests. For
+// expected HTTP rejections, use HTTP directly so no unaccepted socket remains
+// alive during fixture shutdown.
+async function rejectedUpgrade(instance, path, headers = {}) {
+  const url = new URL(path, await instance.ready);
+  return new Promise((resolve, reject) => {
+    const request = httpRequest(url, { headers: { Upgrade: "websocket", Connection: "Upgrade", ...headers } }, response => {
+      const chunks = [];
+      response.on("data", chunk => chunks.push(chunk));
+      response.on("error", reject);
+      response.on("end", () => resolve(new MockResponse(Buffer.concat(chunks), {
+        status: response.statusCode, headers: response.headers,
+      })));
+    });
+    request.on("error", reject);
+    request.end();
+  });
+}
+
+test("bridge session keeps provider credentials on the server and returns only a one-use ticket", async t => {
+  const calls = [];
+  let registered;
+  let issued;
+  const instance = sessionWorker(t, async request => {
+    calls.push(request.url);
+    if (request.url === "https://generativelanguage.googleapis.com/v1beta/auth_tokens") {
+      issued = await request.json();
+      assert.equal(request.headers.get("x-goog-api-key"), fixtureKey);
+      return MockResponse.json({ name: fixtureTemporaryToken });
+    }
+    assert.equal(request.url, `${fixtureBridgeOrigin}/sessions`);
+    assert.equal(request.method, "POST");
+    assert.equal(request.headers.get("authorization"), `Bearer ${fixtureBridgeToken}`);
+    assert.equal(request.headers.get("x-goog-api-key"), null);
+    registered = await request.json();
+    return MockResponse.json({ ticket: fixtureTicket });
+  }, bridgeEnv);
+  const response = await instance.dispatchFetch("http://localhost/device/session?voice=client-override", {
+    method: "POST", headers: authHeaders,
+    body: JSON.stringify({ voice_bridge_url: "https://untrusted.example", token: testToken }),
+  });
+  assert.equal(response.status, 200);
+  const session = await response.json();
+  assert.deepEqual(Object.keys(session).sort(), ["token", "model", "expires_at", "new_session_expires_at", "websocket_url"].sort());
+  assert.equal(calls.length, 2);
+  assert.deepEqual(registered, {
+    token: fixtureTemporaryToken,
+    model: "models/gemini-3.8-live",
+    expires_at: issued.expireTime,
+    new_session_expires_at: issued.newSessionExpireTime,
+    websocket_url: "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained",
+  });
+  assert.equal(session.token, fixtureTicket);
+  assert.equal(session.websocket_url, "wss://esp32-companion-control.stiener.workers.dev/device/voice");
+  for (const secret of [fixtureKey, fixtureBridgeToken, fixtureTemporaryToken, testToken]) {
+    assert.ok(!JSON.stringify(session).includes(secret));
+  }
+});
+
+test("partial, unsafe or reused bridge configuration fails before obtaining a Gemini token", async t => {
+  let calls = 0;
+  const provider = () => { calls++; throw new Error("No outbound request expected"); };
+  const cases = [
+    { VOICE_BRIDGE_URL: bridgeEnv.VOICE_BRIDGE_URL },
+    { VOICE_BRIDGE_TOKEN: bridgeEnv.VOICE_BRIDGE_TOKEN },
+    ...[null, "", "http://voice.example", "https://voice.example/path", "https://voice.example?x=1",
+      "https://voice.example#fragment", "https://user:pass@voice.example", "https://voice.example:8443",
+      "https://127.0.0.1", "https://localhost", "https://dev.localhost", " https://voice.example"].map(value => ({
+      ...bridgeEnv, VOICE_BRIDGE_URL: { type: "json", value },
+    })),
+    ...[null, "", fixtureBridgeToken.toUpperCase(), "short", testToken].map(value => ({
+      ...bridgeEnv, VOICE_BRIDGE_TOKEN: { type: "json", value },
+    })),
+  ];
+  for (const env of cases) {
+    const instance = sessionWorker(t, provider, env);
+    await assertSessionError(await instance.dispatchFetch("http://localhost/device/session", {
+      method: "POST", headers: authHeaders,
+    }), 503, "service_unavailable");
+  }
+  assert.equal(calls, 0);
+});
+
+test("bridge registration rejects redirects, failure bodies and malformed tickets without leakage", async t => {
+  let bridgeResponse;
+  const destinations = [];
+  const instance = sessionWorker(t, request => {
+    destinations.push(request.url);
+    if (new URL(request.url).hostname === "generativelanguage.googleapis.com") {
+      return MockResponse.json({ name: fixtureTemporaryToken });
+    }
+    return bridgeResponse;
+  }, bridgeEnv);
+  const cases = [
+    new MockResponse(fixtureBridgeToken, { status: 503 }),
+    new MockResponse(null, { status: 302, headers: { Location: "https://untrusted.example/leak" } }),
+    MockResponse.json({ ticket: fixtureBridgeToken }),
+    MockResponse.json({ ticket: fixtureTemporaryToken }),
+    MockResponse.json({ ticket: fixtureTicket.toUpperCase() }),
+    MockResponse.json({ ticket: fixtureTicket, extra: fixtureKey }),
+    new MockResponse("not-json", { headers: { "Content-Type": "application/json" } }),
+    MockResponse.json({ ticket: "e".repeat(16385) }),
+  ];
+  for (bridgeResponse of cases) {
+    await assertSessionError(await instance.dispatchFetch("http://localhost/device/session", {
+      method: "POST", headers: authHeaders,
+    }), 503, "voice_bridge_unavailable");
+  }
+  assert.equal(destinations.length, cases.length * 2);
+  assert.ok(destinations.every(url => url === `${fixtureBridgeOrigin}/sessions` ||
+    url === "https://generativelanguage.googleapis.com/v1beta/auth_tokens"));
+});
+
+test("voice route checks the method, upgrade and single ticket before contacting the bridge", async t => {
+  let calls = 0;
+  const instance = sessionWorker(t, () => { calls++; throw new Error("No outbound request expected"); }, bridgeEnv);
+  const wrongMethod = await instance.dispatchFetch("http://localhost/device/voice", { method: "POST" });
+  assert.equal(wrongMethod.headers.get("allow"), "GET");
+  await assertSessionError(wrongMethod, 405, "method_not_allowed");
+  await assertSessionError(await instance.dispatchFetch(`http://localhost/device/voice?access_token=${fixtureTicket}`),
+    426, "websocket_required");
+  for (const query of ["", "?access_token=invalid", `?access_token=${fixtureTicket.toUpperCase()}`,
+    `?access_token=${fixtureTicket}&access_token=${fixtureTicket}`, `?access_token=${fixtureTicket}&url=https://untrusted.example`]) {
+    await assertSessionError(await rejectedUpgrade(instance, `/device/voice${query}`, authHeaders), 401, "unauthorized");
+  }
+  const unconfigured = sessionWorker(t, () => { calls++; throw new Error("No outbound request expected"); });
+  await assertSessionError(await rejectedUpgrade(unconfigured, `/device/voice?access_token=${fixtureTicket}`),
+    503, "service_unavailable");
+  assert.equal(calls, 0);
+});
+
+test("voice proxy passes frames and strips client credentials and backend headers", async t => {
+  let calls = 0;
+  const instance = sessionWorker(t, request => {
+    calls++;
+    assert.equal(request.url, `${fixtureBridgeOrigin}/voice?access_token=${fixtureTicket}`);
+    assert.equal(request.method, "GET");
+    assert.equal(request.headers.get("upgrade"), "websocket");
+    assert.equal(request.headers.get("authorization"), `Bearer ${fixtureBridgeToken}`);
+    for (const header of ["cookie", "origin", "x-untrusted", "x-goog-api-key", "sec-websocket-protocol"]) {
+      assert.equal(request.headers.get(header), null, header);
+    }
+    const [client, server] = Object.values(new WebSocketPair());
+    server.accept();
+    server.addEventListener("message", event => server.send(event.data));
+    return new MockResponse(null, {
+      status: 101, webSocket: client,
+      headers: { "Set-Cookie": `secret=${fixtureBridgeToken}`, "X-Origin-Secret": fixtureKey },
+    });
+  }, bridgeEnv);
+  const response = await instance.dispatchFetch(`http://localhost/device/voice?access_token=${fixtureTicket}`, {
+    headers: { Upgrade: "websocket", ...authHeaders, Cookie: "private=client", Origin: "https://untrusted.example",
+      "X-Untrusted": "must not forward" },
+  });
+  assert.equal(response.status, 101);
+  assert.equal(response.headers.get("set-cookie"), null);
+  assert.equal(response.headers.get("x-origin-secret"), null);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(calls, 1);
+  const socket = response.webSocket;
+  socket.accept();
+  const echoed = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Voice proxy did not forward frame")), 2000);
+    socket.addEventListener("message", event => { clearTimeout(timer); resolve(event.data); }, { once: true });
+  });
+  socket.send('{"setupComplete":{}}');
+  assert.equal(await echoed, '{"setupComplete":{}}');
+  socket.close(1000);
+});
+
+test("voice proxy scrubs origin failures and never follows redirects", async t => {
+  let originStatus;
+  let calls = 0;
+  const instance = sessionWorker(t, request => {
+    calls++;
+    assert.equal(new URL(request.url).origin, fixtureBridgeOrigin);
+    return new MockResponse(fixtureBridgeToken, {
+      status: originStatus, headers: { Location: "https://untrusted.example/leak",
+        "Content-Length": String(fixtureBridgeToken.length), Connection: "close" },
+    });
+  }, bridgeEnv);
+  for (originStatus of [302, 401, 403, 429, 500]) {
+    const unauthorized = originStatus === 401 || originStatus === 403;
+    await assertSessionError(await rejectedUpgrade(instance, `/device/voice?access_token=${fixtureTicket}`),
+      unauthorized ? 401 : 503, unauthorized ? "unauthorized" : "voice_bridge_unavailable");
+  }
+  assert.equal(calls, 5);
 });

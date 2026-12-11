@@ -1,6 +1,10 @@
 # Hardware baseline
 
-Last updated: 2026-11-19. Development device: **COM26**, MAC **44:bd:8d:ec:38:e0**.
+Last updated: 2026-12-01. Primary development device: **COM26**, MAC **44:bd:8d:ec:38:e0**.
+
+Additional verified clone: **COM24**, MAC **44:bd:8d:ed:4e:4c**. On December 1 it was identified as ESP32-S3 revision 0.2 with the same 8 MB flash (c8/4017), 8 MB embedded PSRAM and compatible partition layout. Its original Xiaozhi 2.2.2 image was backed up, then the current standalone **esp32_companion 0.3.0** image was uploaded with all five write hashes verified. Saved Wi-Fi was retained; the companion credential was provisioned privately. All eight normal-image device checks and a device-side cloud session check (HTTP 200) passed. Physical spoken interaction on this clone remains for the user's test. See the December 1 clone entry in [TEST_LOG.md](TEST_LOG.md).
+
+Default host scripts and workspace settings still guard the original COM26 device. The authorized clone upload used its separately verified MAC and generated flash arguments; clone checks selected COM24 and its exact MAC only within that test process. No firmware MAC lock or permanent weakening of the original host guards was introduced.
 
 ## Current specialized build
 

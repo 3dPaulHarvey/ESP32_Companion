@@ -52,7 +52,7 @@ def main():
     for source in policy_tests:
         subprocess.run(flags + ["-fsyntax-only", str(source)], check=True, env=environment)
         print(f"PASS {source.name} (compile-time assertions)", flush=True)
-    runtime_tests = ("local_companion_cycle_test.cpp", "local_pcm_capture_test.cpp")
+    runtime_tests = ("local_companion_cycle_test.cpp", "local_pcm_capture_test.cpp", "duplex_capture_test.cpp")
     with tempfile.TemporaryDirectory(prefix="esp32-companion-cpp-") as temporary:
         for name in runtime_tests:
             executable = Path(temporary) / (Path(name).stem + (".exe" if os.name == "nt" else ""))

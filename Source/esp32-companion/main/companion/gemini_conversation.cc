@@ -5,6 +5,7 @@
 #include "session_probe.h"
 #include "transport_write_policy.h"
 #include "question_stream.h"
+#include "live_barge_policy.h"
 #include "numeric_log.h"
 #if COMPANION_QUESTION_FIXTURE
 #include "question_fixture.h"
@@ -31,8 +32,8 @@
 #endif
 
 namespace {
-constexpr char kHost[] = "generativelanguage.googleapis.com";
 constexpr char kTag[] = "CompanionConversation";
+std::atomic<std::uint32_t> barge_capture_sequence{0x20000000};
 struct PrivateBuffer {
     char* data;
     std::size_t size;
@@ -49,6 +50,7 @@ struct Playback {
 };
 struct StreamingPlayback {
     const int16_t* pcm = nullptr;
+    std::size_t capacity_samples = 0;
     AudioPcmStream stream;
     std::uint32_t played = 0;
     bool ok = false;
@@ -58,17 +60,22 @@ struct StreamingPlayback {
 class Conversation {
 public:
     CompanionConversation::Result result{};
-    explicit Conversation(bool fixture, bool live = false) : fixture_(fixture), live_(live), tag_(live ? "LiveConversation" : kTag) {}
+    explicit Conversation(bool fixture, bool live, companion_session::Endpoint endpoint)
+        : reply_(endpoint),
+          session_deadline_(esp_timer_get_time() + (live ? companion_live_session::kSessionLimitUs : companion_followup::kSessionLimitUs)),
+          endpoint_(endpoint),
+          fixture_(fixture), live_(live), tag_(live ? "LiveConversation" : kTag) {}
     bool Connect(std::string_view temporary) {
         const auto started = esp_timer_get_time();
         if (!Alive()) return false;
         if (!path_.data || !message_.data || !upload_.data || !reply_.ready()) return Fail("allocation_failed");
         std::size_t length = 0;
-        if (!companion_gemini::EncodePath(temporary, path_.data, path_.size, length)) return Fail("invalid_temporary_credential");
+        if (!companion_gemini::EncodePath(temporary, path_.data, path_.size, length, endpoint_)) return Fail("invalid_temporary_credential");
         tls_ = esp_transport_ssl_init();
         if (!tls_) return Fail("tls_init_failed");
         esp_transport_ssl_crt_bundle_attach(tls_, esp_crt_bundle_attach);
-        esp_transport_ssl_set_common_name(tls_, kHost);
+        const auto host = companion_session::Host(endpoint_);
+        esp_transport_ssl_set_common_name(tls_, host);
         writer_ = esp_transport_init();
         if (!writer_) return Fail("writer_init_failed");
         esp_transport_set_context_data(writer_, this);
@@ -90,8 +97,10 @@ public:
         config.ws_path = path_.data; config.user_agent = "ESP32-Companion-Conversation/0.1";
         config.propagate_control_frames = true;
         if (esp_transport_ws_set_config(ws_, &config) != ESP_OK) return Fail("websocket_config_failed");
-        ESP_LOGI("CompanionGemini", "CONNECT_BEGIN no_question=0 no_audio_upload=0 conversation=1");
-        const int connected = esp_transport_connect(ws_, kHost, 443, 8000);
+        ESP_LOGI("CompanionGemini", "CONNECT_BEGIN no_question=0 no_audio_upload=0 conversation=1 voice_bridge=%d audio_limit=%u psram_free=%u",
+            endpoint_ == companion_session::Endpoint::VoiceBridge, static_cast<unsigned>(reply_.capacity()),
+            static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+        const int connected = esp_transport_connect(ws_, host, 443, 8000);
         result.connection.upgrade_http = esp_transport_ws_get_upgrade_request_status(ws_);
         if (connected || result.connection.upgrade_http != 101) return Fail("websocket_upgrade_failed");
         const auto upgrade_ms = static_cast<unsigned>((esp_timer_get_time() - started) / 1000);
@@ -115,13 +124,16 @@ public:
     bool Alive() {
         if (CompanionSessionProbe::QuestionCancelled()) return Fail("cancelled");
         if (!WifiManager::GetInstance().IsConnected()) return Fail("wifi_lost");
-        return esp_timer_get_time() < session_deadline_ || Fail("session_timeout");
+        if (esp_timer_get_time() < session_deadline_) return true;
+        session_expired_ = true;
+        return Fail("session_timeout");
     }
+    bool SessionExpired() const { return session_expired_; }
     bool Turn(companion_question::Pcm& input, unsigned number) {
         if (!Alive()) return false;
         if (!input.data() || number == 0 || number > companion_followup::kMaxTurns) return Fail("invalid_input");
         reply_.Clear();
-        auto& turn = result.turns[number - 1];
+        auto& turn = result.ForTurn(number);
         active_turn_ = number;
         CompanionSessionProbe::SetConversationStage(CompanionSessionProbe::VoiceStage::Connecting, number);
         const auto upload_started = esp_timer_get_time();
@@ -141,7 +153,7 @@ public:
             turn.upload_ms = (esp_timer_get_time() - upload_started) / 1000;
             if (!sent) return Alive() ? Fail("audio_send_failed") : false;
             mbedtls_platform_zeroize(upload_.data, upload_.size);
-            turn.input_bytes += count * 2; ++turn.input_chunks;
+            result.RecordInput(number, count * 2);
             // The write already used part of this 40 ms audio slot. Anchor
             // each slot to its own send start, without catching up in bursts
             // after a slow write or adding write time to every interval.
@@ -187,7 +199,7 @@ public:
             if (healthy) healthy = Pump(50);
             else vTaskDelay(pdMS_TO_TICKS(10));
         }
-        turn.played_samples = playback.played;
+        result.RecordPlayback(number, playback.played);
         const auto settle = esp_timer_get_time() + 150000;
         while (healthy && esp_timer_get_time() < settle) healthy = Pump(20);
         turn.playback_ms = (esp_timer_get_time() - started) / 1000;
@@ -203,159 +215,339 @@ public:
             number, turn.upload_ms, turn.first_audio_ms, turn.generation_complete_ms, turn.turn_complete_ms, turn.playback_start_ms);
         return true;
     }
-    bool LiveTurn(const std::shared_ptr<companion_question::QuestionStream>& input, unsigned number) {
-        if (!input || !input->ready() || !number || number > result.turns.size()) return Fail("invalid_input");
+    bool UploadLive(const std::shared_ptr<companion_question::QuestionStream>& input, unsigned number,
+                    companion_live_barge::UploadCursor& upload, bool allow_end) {
+        auto& turn = result.ForTurn(number);
+        if (input->cancelled.load(std::memory_order_acquire)) return Fail("capture_cancelled");
+        const bool captured = input->finished.load(std::memory_order_acquire);
+        const auto available = input->available_samples.load(std::memory_order_acquire);
+        if (!upload.Valid(available, companion_question::QuestionStream::kCapacitySamples)) return Fail("invalid_capture_prefix");
+        if (captured && !input->result.success) return Fail(input->result.reason);
+        const auto count = turn.input_ended ? 0 : upload.Next(available, captured, esp_timer_get_time());
+        if (count) {
+            const auto size = companion_question::EncodeFrame(input->data() + upload.samples, count, upload_.data, upload_.size);
+            if (!size) return Fail("audio_encode_failed");
+            const auto started = esp_timer_get_time();
+            const bool sent = Send(1, upload_.data, size, 1000);
+            const auto send_ms = static_cast<unsigned>((esp_timer_get_time() - started) / 1000);
+            turn.max_send_ms = std::max(turn.max_send_ms, send_ms);
+            if (send_ms >= 250) ++turn.slow_sends;
+            mbedtls_platform_zeroize(upload_.data, upload_.size);
+            if (!sent) return Fail("audio_send_failed");
+            upload.Sent(count, started);
+            if (active_turn_ == number) turn_started_us_ = upload.started_us;
+            result.RecordInput(number, count * 2);
+        }
+        if (allow_end && !turn.input_ended && upload.EndReady(available, captured)) {
+            char end[sizeof(companion_question::kEnd)];
+            std::memcpy(end, companion_question::kEnd, sizeof(end));
+            const bool ended = Send(1, end, sizeof(end) - 1, 1000);
+            mbedtls_platform_zeroize(end, sizeof(end));
+            if (!ended) return Fail("audio_end_failed");
+            turn.input_ended = true;
+            turn.upload_ms = static_cast<unsigned>((esp_timer_get_time() - upload.started_us) / 1000);
+            upload.response_deadline_us = esp_timer_get_time() + 30000000;
+            CompanionSessionProbe::SetConversationStage(CompanionSessionProbe::VoiceStage::Connecting, number);
+            ESP_LOGI(tag_, "INPUT turn=%u request=%lu bytes=%u chunks=%u ended=1 upload_ms=%u live=1", number,
+                static_cast<unsigned long>(input->request()), turn.input_bytes, turn.input_chunks, turn.upload_ms);
+        }
+        return true;
+    }
+    // The AudioService retains producers until they publish finished. On every
+    // terminal path, detach any playback pointer before its stack owner exits.
+    void ReleaseLiveInput(const std::shared_ptr<companion_question::QuestionStream>& input, bool cancel) {
+        if (!input) return;
+        auto& audio = AudioService::GetInstance();
+        if (cancel) {
+            input->cancelled.store(true, std::memory_order_release);
+            audio.EndBargeIn(input->request(), false);
+            audio.CancelQuestionStream(input->request());
+            while (!input->finished.load(std::memory_order_acquire)) vTaskDelay(pdMS_TO_TICKS(5));
+        }
+        audio.ReleaseQuestionStream(input->request());
+    }
+    bool LiveTurn(const std::shared_ptr<companion_question::QuestionStream>& input, unsigned number,
+                  companion_live_barge::UploadCursor& upload,
+                  std::shared_ptr<companion_question::QuestionStream>& next_input,
+                  companion_live_barge::UploadCursor& next_upload) {
+        if (!input || !input->ready() || !number) return Fail("invalid_input");
+        // The previous LiveTurn consumed its logical turnComplete and joined
+        // playback. Its pending input cursor remains intact across this reset.
         reply_.Clear();
+        // Bound one response's protocol traffic without imposing a cumulative
+        // byte/message quota on otherwise healthy longer conversations.
+        response_bytes_ = 0;
+        response_messages_ = 0;
         active_turn_ = number;
-        auto& turn = result.turns[number - 1];
+        turn_started_us_ = upload.started_us;
+        auto& turn = result.ForTurn(number);
+        struct UploadHealth {
+            const char* tag;
+            CompanionConversation::Turn& turn;
+            ~UploadHealth() {
+                if (turn.input_chunks) ESP_LOGI(tag, "UPLOAD_HEALTH turn=%u bytes=%u chunks=%u ended=%d upload_ms=%u max_send_ms=%u slow_sends=%u",
+                    turn.number, turn.input_bytes, turn.input_chunks, turn.input_ended, turn.upload_ms, turn.max_send_ms, turn.slow_sends);
+            }
+        } upload_health{tag_, turn};
+        auto& audio = AudioService::GetInstance();
+        companion_live_barge::Handoff handoff;
+        companion_live_barge::EarlyResponse early_response;
         StreamingPlayback playback;
         playback.pcm = reply_.samples();
-        bool playback_started = false, healthy = true;
-        std::size_t sent_samples = 0;
-        std::int64_t upload_started = 0, next_send = 0, response_deadline = 0;
-        // No buffer may be cleared until this helper is done, even on failure.
-        auto stop_playback = [&]() {
+        playback.capacity_samples = reply_.capacity() / 2;
+        std::shared_ptr<companion_question::QuestionStream> barge;
+        bool playback_started = false, healthy = true, listener_attached = false, server_reported = false;
+        auto end_listener = [&](bool keep) {
+            if (listener_attached) {
+                audio.EndBargeIn(barge->request(), keep);
+                listener_attached = false;
+            }
+            if (barge && (!keep || !barge->speech_started.load(std::memory_order_acquire))) {
+                barge->cancelled.store(true, std::memory_order_release);
+                while (!barge->finished.load(std::memory_order_acquire)) vTaskDelay(pdMS_TO_TICKS(5));
+                audio.ReleaseQuestionStream(barge->request());
+            }
+        };
+        auto accept_barge = [&]() {
+            if (!barge || handoff.local() || !barge->speech_started.load(std::memory_order_acquire)) return true;
+            handoff.AcceptLocal();
+            playback.stream.interrupted.store(true, std::memory_order_release);
+            // EndBargeIn serializes acceptance with detaching the pointer. An
+            // accepted capture keeps recording independently of old playback.
+            end_listener(true);
+            next_input = barge;
+            CompanionSessionProbe::SetConversationStage(CompanionSessionProbe::VoiceStage::LiveListening, number + 1);
+            ESP_LOGI(tag_, "BARGE_IN turn=%u accepted=1 next_turn=%u request=%lu limit=0", number,
+                number + 1, static_cast<unsigned long>(barge->request()));
+            if (endpoint_ == companion_session::Endpoint::VoiceBridge) {
+                // Local audio has already stopped. Invalidate pending cloned
+                // speech before uploading the next input, even when Google's
+                // original response finished before local playback did.
+                char interrupt[companion_gemini::kVoiceBridgeInterrupt.size() + 1]{};
+                std::memcpy(interrupt, companion_gemini::kVoiceBridgeInterrupt.data(), sizeof(interrupt) - 1);
+                const bool sent = Send(1, interrupt, sizeof(interrupt) - 1, 1000);
+                mbedtls_platform_zeroize(interrupt, sizeof(interrupt));
+                if (!sent) return Fail("voice_interrupt_send_failed");
+            }
+            return true;
+        };
+        auto join_playback = [&](bool cancel) {
             if (!playback_started) return;
-            playback.stream.cancelled.store(true, std::memory_order_release);
+            if (cancel) playback.stream.cancelled.store(true, std::memory_order_release);
             while (!playback.done.load(std::memory_order_acquire)) vTaskDelay(pdMS_TO_TICKS(5));
         };
         while (healthy) {
-            if (!Alive()) { healthy = false; break; }
-            if (input->cancelled.load(std::memory_order_acquire)) { Fail("capture_cancelled"); healthy = false; break; }
-            const bool captured = input->finished.load(std::memory_order_acquire);
-            const auto available = input->available_samples.load(std::memory_order_acquire);
-            if (available > companion_question::QuestionStream::kCapacitySamples || sent_samples > available) {
-                Fail("invalid_capture_prefix"); healthy = false; break;
-            }
-            if (captured && !input->result.success) { Fail(input->result.reason); healthy = false; break; }
-            if (!turn.input_ended && available > sent_samples && esp_timer_get_time() >= next_send &&
-                (available - sent_samples >= companion_question::kChunkSamples || captured)) {
-                const auto count = std::min(companion_question::kChunkSamples, available - sent_samples);
-                const auto size = companion_question::EncodeFrame(input->data() + sent_samples, count, upload_.data, upload_.size);
-                if (!size) { Fail("audio_encode_failed"); healthy = false; break; }
-                const auto started = esp_timer_get_time();
-                if (!upload_started) { upload_started = turn_started_us_ = started; }
-                const bool sent = Send(1, upload_.data, size, 1000);
-                const auto send_ms = static_cast<unsigned>((esp_timer_get_time() - started) / 1000);
-                turn.max_send_ms = std::max(turn.max_send_ms, send_ms);
-                if (send_ms >= 250) ++turn.slow_sends;
-                mbedtls_platform_zeroize(upload_.data, upload_.size);
-                if (!sent) { Fail("audio_send_failed"); healthy = false; break; }
-                sent_samples += count; turn.input_bytes += count * 2; ++turn.input_chunks;
-                next_send = started + static_cast<std::int64_t>(count) * 1000000 / 16000;
-            }
-            if (!turn.input_ended && captured && sent_samples == available) {
-                if (!sent_samples) { Fail("quiet_timeout"); healthy = false; break; }
-                char end[sizeof(companion_question::kEnd)];
-                std::memcpy(end, companion_question::kEnd, sizeof(end));
-                const bool ended = Send(1, end, sizeof(end) - 1, 1000);
-                mbedtls_platform_zeroize(end, sizeof(end));
-                if (!ended) { Fail("audio_end_failed"); healthy = false; break; }
-                turn.input_ended = true;
-                turn.upload_ms = static_cast<unsigned>((esp_timer_get_time() - upload_started) / 1000);
-                response_deadline = esp_timer_get_time() + 30000000;
-                CompanionSessionProbe::SetConversationStage(CompanionSessionProbe::VoiceStage::Connecting, number);
-                ESP_LOGI(tag_, "INPUT turn=%u request=%lu bytes=%u chunks=%u ended=1 upload_ms=%u live=1", number,
-                    static_cast<unsigned long>(input->request()), turn.input_bytes, turn.input_chunks, turn.upload_ms);
-            }
-            // Keep the microphone closed before the first speaker sample; this
-            // board currently has no acoustic echo cancellation/barge-in.
-            if (turn.input_ended && reply_.state.bytes && !playback_started) {
+            early_response.Observe(reply_.state.interrupted, playback_started, handoff.local());
+            if (!Alive() || !UploadLive(input, number, upload, true)) { healthy = false; break; }
+            handoff.ObserveServer(reply_.state.interrupted, reply_.state.turn_complete);
+            // The initial recording is sealed before output starts. A separate
+            // AEC-backed listener now owns the mic during this reply.
+            if (turn.input_ended && reply_.state.bytes && !playback_started && !handoff.interrupted()) {
                 playback.stream.available_samples.store(reply_.state.bytes / 2, std::memory_order_release);
                 playback.stream.finished.store(reply_.state.generation_complete || reply_.state.turn_complete, std::memory_order_release);
+                if (!fixture_) {
+                    const auto request = barge_capture_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+                    barge = audio.BeginBargeIn(request, playback.stream);
+                    listener_attached = barge != nullptr;
+                    if (!barge) ESP_LOGW(tag_, "BARGE_IN turn=%u armed=0 reason=unavailable", number);
+                }
                 if (xTaskCreate([](void* context) {
                         auto& p = *static_cast<StreamingPlayback*>(context);
-                        p.ok = AudioService::GetInstance().PlayStreamingPcm(p.pcm, companion_voice::kAudioLimit / 2, p.stream, p.played);
+                        p.ok = AudioService::GetInstance().PlayStreamingPcm(p.pcm, p.capacity_samples, p.stream, p.played);
                         p.done.store(true, std::memory_order_release); vTaskDelete(nullptr);
                     }, "live_pcm", 4096, &playback, 3, nullptr) != pdPASS) {
                     Fail("playback_task_failed"); healthy = false; break;
                 }
                 playback_started = true;
             }
+            if (!accept_barge()) { healthy = false; break; }
+            if (reply_.state.interrupted && !server_reported) {
+                server_reported = true;
+                playback.stream.interrupted.store(true, std::memory_order_release);
+                // Keep an acceptance that raced the server event; otherwise a
+                // fresh follow-up capture will start after this turn closes.
+                end_listener(true);
+                if (!accept_barge()) { healthy = false; break; }
+                ESP_LOGI(tag_, "BARGE_IN turn=%u server_interrupted=1", number);
+            }
             if (playback_started) {
-                playback.stream.available_samples.store(reply_.state.bytes / 2, std::memory_order_release);
-                if (reply_.state.generation_complete || reply_.state.turn_complete)
-                    playback.stream.finished.store(true, std::memory_order_release);
+                if (!handoff.interrupted()) {
+                    playback.stream.available_samples.store(reply_.state.bytes / 2, std::memory_order_release);
+                    if (reply_.state.generation_complete || reply_.state.turn_complete)
+                        playback.stream.finished.store(true, std::memory_order_release);
+                }
                 const auto started = playback.stream.started_us.load(std::memory_order_acquire);
                 if (started && !turn.playback_start_ms) {
-                    turn.playback_start_ms = static_cast<unsigned>((started - upload_started) / 1000);
+                    turn.playback_start_ms = static_cast<unsigned>((started - upload.started_us) / 1000);
                     const auto speech_end = input->speech_end_us.load(std::memory_order_acquire);
                     turn.end_to_playback_ms = speech_end && started >= speech_end ? static_cast<unsigned>((started - speech_end) / 1000) : 0;
-                    CompanionSessionProbe::SetConversationStage(CompanionSessionProbe::VoiceStage::Speaking, number);
+                    if (!handoff.interrupted()) CompanionSessionProbe::SetConversationStage(CompanionSessionProbe::VoiceStage::Speaking, number);
                 }
                 if (playback.done.load(std::memory_order_acquire)) {
                     if (!playback.ok) { Fail("playback_failed"); healthy = false; break; }
-                    if (reply_.state.turn_complete) break;
+                    // Serialize disarm with one last acceptance check, so speech
+                    // at the end of a reply is not lost to a polling race.
+                    end_listener(true);
+                    if (!accept_barge()) { healthy = false; break; }
                 }
             }
-            if (response_deadline && esp_timer_get_time() >= response_deadline) { Fail("turn_timeout"); healthy = false; break; }
+            // Send the new microphone prefix immediately to trigger server VAD.
+            // Its EOF waits for the old turn boundary and the next LiveTurn.
+            if (next_input && handoff.next_action() == companion_live_barge::NextAction::UploadPrefix &&
+                !UploadLive(next_input, number + 1, next_upload, handoff.may_end_next_input())) { healthy = false; break; }
+            // Automatic server VAD may already be preparing the next reply.
+            // Once the old boundary arrives, never Pump another message under
+            // its validator while the interrupted speaker task is winding down.
+            if (!handoff.may_receive_current_response()) join_playback(false);
+            if (early_response.reset_ready(reply_.state.turn_complete)) {
+                if (!early_response.Reset()) { Fail("early_response_limit"); healthy = false; break; }
+                reply_.Clear();
+                handoff = companion_live_barge::Handoff{};
+                server_reported = false;
+                turn.first_audio_ms = turn.generation_complete_ms = turn.turn_complete_ms = 0;
+                ESP_LOGI(tag_, "BARGE_IN turn=%u early_response=1 discarded=%u", number, early_response.discarded());
+                continue;
+            }
+            const bool playback_done = !playback_started || playback.done.load(std::memory_order_acquire);
+            if (handoff.current_done(turn.input_ended, playback_done)) break;
+            if (upload.response_deadline_us && esp_timer_get_time() >= upload.response_deadline_us) {
+                Fail("turn_timeout"); healthy = false; break;
+            }
             if (!Pump(10)) { healthy = false; break; }
-            if (!upload_started && reply_.state.bytes) { Fail("unsolicited_audio"); healthy = false; break; }
+            if (!upload.started_us && reply_.state.bytes) { Fail("unsolicited_audio"); healthy = false; break; }
         }
+        end_listener(healthy);
+        if (healthy) healthy = accept_barge();
+        join_playback(!healthy);
+        result.RecordPlayback(number, playback.played);
         if (!healthy) {
-            input->cancelled.store(true, std::memory_order_release);
-            stop_playback();
+            ReleaseLiveInput(next_input, true);
+            next_input.reset();
             return false;
         }
         turn.turn_complete = reply_.state.turn_complete;
+        turn.interrupted = handoff.interrupted();
         turn.audio_bytes = reply_.state.bytes; turn.audio_chunks = reply_.state.chunks;
-        turn.played_samples = playback.played; turn.duration_ms = turn.audio_bytes / 48;
+        turn.duration_ms = turn.audio_bytes / 48;
         turn.rms = reply_.rms(); turn.peak = reply_.state.peak; turn.clipped = reply_.state.clipped;
         turn.underruns = playback.stream.underruns.load();
         const auto playback_at = playback.stream.started_us.load();
         const auto playback_done = playback.stream.done_us.load(std::memory_order_acquire);
         turn.playback_ms = playback_at && playback_done >= playback_at ? static_cast<unsigned>((playback_done - playback_at) / 1000) : 0;
-        if (!turn.input_ended || !turn.turn_complete || turn.played_samples * 2 != turn.audio_bytes) return Fail("incomplete_live_turn");
+        if (!turn.input_ended || !turn.turn_complete || (!turn.interrupted && turn.played_samples * 2 != turn.audio_bytes))
+            return Fail("incomplete_live_turn");
         ++result.completed_turns;
-        ESP_LOGI(tag_, "TURN turn=%u audio_bytes=%u chunks=%u played_samples=%u duration_ms=%u rms=%u peak=%u clipped=%u playback_ms=%u underruns=%u",
-            number, turn.audio_bytes, turn.audio_chunks, turn.played_samples, turn.duration_ms, turn.rms, turn.peak, turn.clipped, turn.playback_ms, turn.underruns);
+        if (turn.interrupted) ++result.interrupted_turns;
+        ESP_LOGI(tag_, "TURN turn=%u audio_bytes=%u chunks=%u played_samples=%u duration_ms=%u rms=%u peak=%u clipped=%u playback_ms=%u underruns=%u interrupted=%d",
+            number, turn.audio_bytes, turn.audio_chunks, turn.played_samples, turn.duration_ms, turn.rms, turn.peak, turn.clipped,
+            turn.playback_ms, turn.underruns, turn.interrupted);
         ESP_LOGI(tag_, "TIMING turn=%u upload_ms=%u first_audio_ms=%u generation_complete_ms=%u turn_complete_ms=%u playback_start_ms=%u end_to_playback_ms=%u",
             number, turn.upload_ms, turn.first_audio_ms, turn.generation_complete_ms, turn.turn_complete_ms, turn.playback_start_ms, turn.end_to_playback_ms);
         return true;
     }
     bool Live(std::uint32_t capture_id) {
-        companion_live_session::Policy policy(session_deadline_ - companion_followup::kSessionLimitUs);
+        companion_live_session::Policy policy(session_deadline_ - companion_live_session::kSessionLimitUs);
         auto& audio = AudioService::GetInstance();
-        while (capture_id) {
-            auto input = audio.GetQuestionStream(capture_id);
-            if (!input || !input->ready()) return Fail("capture_unavailable");
-            while (!input->available_samples.load(std::memory_order_acquire) && !input->finished.load(std::memory_order_acquire))
+        auto input = audio.GetQuestionStream(capture_id);
+        if (!input) return Fail("capture_unavailable");
+        companion_live_barge::UploadCursor upload;
+        while (input) {
+            if (!input->ready()) return Fail("capture_unavailable");
+            // A capture accepted before idle expiry retains its complete
+            // speech-start window. Its silence still leaves the old idle
+            // deadline intact, and the absolute session limit always applies.
+            if (!policy.capture_active() && !policy.BeginCapture(esp_timer_get_time())) {
+                ReleaseLiveInput(input, true);
+                result.reason = policy.status(esp_timer_get_time()) == companion_live_session::Status::IdleExpired
+                    ? "idle_timeout" : "session_limit";
+                break;
+            }
+            while (!input->available_samples.load(std::memory_order_acquire) && !input->finished.load(std::memory_order_acquire)) {
                 if (!Pump(20) || go_away_) {
-                    input->cancelled.store(true);
+                    ReleaseLiveInput(input, true);
                     if (go_away_) { result.reason = "provider_going_away"; return true; }
                     return false;
                 }
-            if (input->finished.load(std::memory_order_acquire) && !input->result.success) return Fail(input->result.reason);
+            }
+            if (input->finished.load(std::memory_order_acquire) && !input->result.success) {
+                const auto reason = input->result.reason;
+                ReleaseLiveInput(input, true);
+                return Fail(reason);
+            }
             const bool quiet = input->finished.load(std::memory_order_acquire) && !input->available_samples.load(std::memory_order_acquire);
             if (!quiet) {
-                if (!policy.BeginTurn(esp_timer_get_time())) { input->cancelled.store(true); result.reason = "session_limit"; break; }
-                if (!LiveTurn(input, policy.turns() + 1)) { audio.CancelQuestionStream(capture_id); audio.ReleaseQuestionStream(capture_id); return false; }
-                audio.ReleaseQuestionStream(capture_id);
-                if (!policy.CompleteTurn(esp_timer_get_time())) { result.reason = "session_limit"; break; }
-                if (policy.status(esp_timer_get_time()) == companion_live_session::Status::TurnLimit || go_away_) {
-                    result.reason = go_away_ ? "provider_going_away" : "turn_limit"; break;
+                if (!policy.BeginTurn(esp_timer_get_time())) {
+                    ReleaseLiveInput(input, true); result.reason = "session_limit"; break;
+                }
+                std::shared_ptr<companion_question::QuestionStream> next_input;
+                companion_live_barge::UploadCursor next_upload;
+                if (!LiveTurn(input, policy.turns() + 1, upload, next_input, next_upload)) {
+                    ReleaseLiveInput(input, true);
+                    ReleaseLiveInput(next_input, true);
+                    return false;
+                }
+                ReleaseLiveInput(input, false);
+                if (!policy.CompleteTurn(esp_timer_get_time())) {
+                    ReleaseLiveInput(next_input, true); result.reason = "session_limit"; break;
+                }
+                if (go_away_) {
+                    ReleaseLiveInput(next_input, true);
+                    result.reason = "provider_going_away"; break;
                 }
                 ++result.followup_captures;
+                if (next_input) {
+                    input = std::move(next_input);
+                    upload = next_upload;
+                    continue;
+                }
                 CompanionSessionProbe::SetConversationStage(CompanionSessionProbe::VoiceStage::FollowupRequested, policy.turns() + 1);
             } else {
+                policy.DiscardCapture();
                 ++result.quiet_discards;
-                audio.ReleaseQuestionStream(capture_id);
+                ReleaseLiveInput(input, false);
                 if (!result.completed_turns) { result.reason = "quiet_timeout"; break; }
                 CompanionSessionProbe::SetConversationStage(CompanionSessionProbe::VoiceStage::WarmIdle, policy.turns() + 1);
                 ESP_LOGI(tag_, "WARM remaining_ms=%u turns=%u connection_open=1",
                     static_cast<unsigned>(policy.remaining_us(esp_timer_get_time()) / 1000), policy.turns());
             }
-            input.reset(); capture_id = 0;
-            while (policy.status(esp_timer_get_time()) == companion_live_session::Status::Ready && !go_away_) {
+            input.reset(); upload = {}; capture_id = 0;
+            while (!go_away_) {
+                // Consume a published wake before evaluating idle expiry. Its
+                // submission timestamp, not this task's polling delay, decides
+                // whether it was admitted within the idle window.
+                capture_id = CompanionSessionProbe::TakeLiveCaptureId();
+                const auto waiting_state = policy.status(esp_timer_get_time());
+                // A producer may publish between the first empty read and
+                // expiry being observed. Recheck after observing expiry so a
+                // capture published before the deadline is not abandoned.
+                if (!capture_id && waiting_state != companion_live_session::Status::Ready)
+                    capture_id = CompanionSessionProbe::TakeLiveCaptureId();
+                if (capture_id) {
+                    input = audio.GetQuestionStream(capture_id);
+                    if (!input) return Fail("capture_unavailable");
+                    const auto now = esp_timer_get_time();
+                    const auto submitted = input->submitted_us.load(std::memory_order_acquire);
+                    const auto admitted = submitted ? submitted : now;
+                    const auto admission_state = policy.status(admitted);
+                    if (admitted > now || admission_state == companion_live_session::Status::InvalidClock) {
+                        ReleaseLiveInput(input, true);
+                        return Fail("invalid_input");
+                    }
+                    if (!policy.BeginCapture(admitted)) {
+                        ReleaseLiveInput(input, true);
+                        input.reset(); capture_id = 0;
+                    }
+                    break;
+                }
+                if (waiting_state != companion_live_session::Status::Ready) break;
                 if (!Pump(50)) {
                     if (!std::strcmp(result.reason, "session_timeout")) { result.reason = "session_limit"; return true; }
                     return false;
                 }
                 if (go_away_) break;
-                capture_id = CompanionSessionProbe::TakeLiveCaptureId();
-                if (capture_id) break;
             }
-            if (!capture_id) result.reason = go_away_ ? "provider_going_away" : "idle_timeout";
+            if (!capture_id) result.reason = go_away_ ? "provider_going_away" :
+                policy.status(esp_timer_get_time()) == companion_live_session::Status::SessionExpired ? "session_limit" : "idle_timeout";
         }
         return true;
     }
@@ -430,11 +622,13 @@ private:
     companion_gemini::FrameTracker frames_{companion_voice::kMessageLimit};
     esp_transport_handle_t tls_ = nullptr, writer_ = nullptr, ws_ = nullptr;
     char scratch_[512]{}, control_[125]{};
-    std::int64_t session_deadline_ = esp_timer_get_time() + companion_followup::kSessionLimitUs;
+    std::int64_t session_deadline_;
+    const companion_session::Endpoint endpoint_;
     std::size_t response_bytes_ = 0, close_drain_ = 0;
     unsigned response_messages_ = 0;
     bool closed_ = false;
     bool go_away_ = false;
+    bool session_expired_ = false;
     unsigned active_turn_ = 0;
     std::int64_t turn_started_us_ = 0;
     bool send_failure_reported_ = false;
@@ -517,7 +711,7 @@ private:
             int tls_error = 0, flags = 0;
             const auto handle = esp_transport_get_error_handle(tls_);
             const int tls_status = handle ? esp_tls_get_and_clear_last_error(handle, &tls_error, &flags) : 0;
-            const auto& turn = result.turns[active_turn_ ? active_turn_ - 1 : 0];
+            const auto& turn = active_turn_ ? result.ForTurn(active_turn_) : result.turns[0];
             ESP_LOGW(tag_, "SEND_FAILURE turn=%u opcode=%u expected=%u returned=%d elapsed_ms=%u system_errno=%d socket_errno=%d tls_status=%d tls_error=%d tls_flags=%d input_bytes=%u input_chunks=%u wifi=%d rssi=%d internal_free=%u",
                 active_turn_, opcode, static_cast<unsigned>(size), sent, static_cast<unsigned>((esp_timer_get_time() - started) / 1000),
                 system_error, esp_transport_get_errno(tls_), tls_status, tls_error, flags, turn.input_bytes, turn.input_chunks,
@@ -572,7 +766,7 @@ private:
                 if (ok && reply_.state.go_away) go_away_ = true;
                 if (!ok) Fail(reply_.reason);
                 if (ok && active_turn_) {
-                    auto& turn = result.turns[active_turn_ - 1];
+                    auto& turn = result.ForTurn(active_turn_);
                     const auto elapsed = static_cast<unsigned>((esp_timer_get_time() - turn_started_us_) / 1000);
                     if (first_audio && reply_.state.bytes) turn.first_audio_ms = elapsed;
                     if (!generated && reply_.state.generation_complete) turn.generation_complete_ms = elapsed;
@@ -588,22 +782,23 @@ private:
 }  // namespace
 
 namespace CompanionConversation {
-Result RunLive(std::string_view temporary, std::uint32_t first_capture_id, bool fixture) {
-    Conversation conversation(fixture, true);
+Result RunLive(std::string_view temporary, std::uint32_t first_capture_id, bool fixture, companion_session::Endpoint endpoint) {
+    Conversation conversation(fixture, true, endpoint);
     const bool ran = conversation.Connect(temporary) && conversation.Live(first_capture_id);
-    const char* primary = conversation.result.reason;
+    const bool reached_limit = conversation.SessionExpired();
+    const char* primary = reached_limit ? "session_limit" : conversation.result.reason;
     const bool closed = conversation.Close();
     if (!closed) conversation.result.cleanup_reason = conversation.result.reason;
     conversation.result.reason = primary;
-    conversation.result.ok = ran && closed;
+    conversation.result.ok = (ran || reached_limit) && closed;
     conversation.result.connection.ok = conversation.result.ok;
     auto& audio = AudioService::GetInstance();
     audio.CancelQuestionStream(first_capture_id);
     audio.ReleaseQuestionStream(first_capture_id);
     return conversation.result;
 }
-Result Run(std::string_view temporary, companion_question::Pcm& first, bool fixture) {
-    Conversation conversation(fixture);
+Result Run(std::string_view temporary, companion_question::Pcm& first, bool fixture, companion_session::Endpoint endpoint) {
+    Conversation conversation(fixture, false, endpoint);
     if (!conversation.Connect(temporary)) { first.Clear(); return conversation.result; }
     companion_question::Pcm* input = &first;
     std::unique_ptr<companion_question::Pcm> next;

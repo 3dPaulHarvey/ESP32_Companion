@@ -1,5 +1,15 @@
 # Standalone wake operation
 
+## Speech barge-in, 2026-12-09
+
+The current normal image supports speech interruption during a live answer,
+using local echo cancellation and voice detection. It stops queued playback
+and sends the interruption into the same Gemini session. See
+[implementation, physical trials and limits](BARGE_IN.md). The subsequent user-selected
+settings allow ten seconds to start initial and follow-up speech, remove the
+turn-count cap, and extend the local session lifetime to four minutes. Text size,
+30-second idle and response timeouts, and failure cleanup remain unchanged.
+
 ## Streaming upgrade, 2026-11-19
 
 Version 0.3.0 replaces the normal autonomous question path with live microphone and speaker streaming. The current upload and validation result is recorded in [Response performance](PERFORMANCE.md). The older checkpoints and fixed-capture test procedure below remain historical/diagnostic evidence.
@@ -11,12 +21,14 @@ Version 0.3.0 replaces the normal autonomous question path with live microphone 
 Normal operation:
 
 1. At READY, say **Hi, E-S-P** and wait for **ASK NOW**. The microphone warms up for 200 ms while authenticated connection setup starts in parallel.
-2. Ask naturally. Local VAD accepts sustained speech, retains 320 ms of leading audio, and streams the question. Recording ends after approximately 600 ms without detected speech. Four seconds is now a wait for speech to begin; the maximum total capture is ten seconds.
+2. Ask naturally. Local VAD accepts sustained speech, retains 320 ms of leading audio, and streams the question. Recording ends after approximately 600 ms without detected speech. There are ten seconds to start speaking, followed by a separate maximum of ten seconds of retained utterance audio including pre-roll. Waiting does not consume the utterance budget.
 3. The screen changes to **CONNECTING** without an end cue or 800 ms cue wait. Incoming reply audio starts playing after a 120 ms buffer, before the complete answer has arrived when possible.
-4. After the answer, ASK NOW opens for an optional follow-up. Quiet input is discarded locally, with zero question audio uploaded.
-5. READY after quiet retains the connection for the remainder of a 30-second idle window measured from the preceding answer. A new wake during that window reuses the connection and conversation context. The connection closes after idle, eight answers, or two minutes total. A later wake creates a fresh session.
+4. After the answer, ASK NOW opens for up to ten seconds for an optional follow-up. Quiet input is discarded locally, with zero question audio uploaded.
+5. READY after quiet retains the connection for the remainder of a 30-second idle window measured from the preceding answer; the ten-second follow-up wait is included. A new wake during that window reuses the connection and conversation context. The connection closes after idle or four minutes total, with no turn-count cap. A later wake creates a fresh session.
 
-Wi-Fi modem power saving is disabled when the saved station connects. Cloudflare, the Gemini model, the deployed token policy and the calibrated microphone/wake gains are unchanged. There is no barge-in or acoustic echo cancellation: microphone recording finishes before speaker playback starts. Disconnects and ambiguous uploads never trigger automatic question replay.
+The four-minute limit is a local firmware policy, not Gemini's audio-session limit. It starts after credential retrieval, before Gemini connection setup. The Worker still issues five-minute credentials. Longer sessions with resumption require separate lifecycle work. The device retains only a fixed number of diagnostic turn records and cumulative totals, so additional turns do not grow memory use. `max_turns=0` in live feature metadata denotes no turn-count cap; legacy fixed-capture diagnostics still use their two-turn policy.
+
+Wi-Fi modem power saving is disabled when the saved station connects. Cloudflare, the Gemini model, the deployed token policy and the calibrated microphone/wake gains are unchanged. The December 9 barge-in update adds an echo-cancelled capture path during live playback. Disconnects and ambiguous uploads never trigger automatic question replay.
 
 Use the read-only live observer for this path:
 

@@ -30,6 +30,7 @@
 #endif
 #if CONFIG_COMPANION_FOLLOWUP
 #include "companion/question_stream.h"
+struct BargeInCapture;
 #endif
 
 class AfeWakeWord;
@@ -44,6 +45,7 @@ class AfeWakeWord;
 #endif
 #if CONFIG_COMPANION_FOLLOWUP
 #define AS_EVENT_QUESTION_STREAM_RUNNING (1 << 5)
+#define AS_EVENT_BARGE_IN_RUNNING (1 << 6)
 #endif
 
 #if CONFIG_COMPANION_GEMINI_VOICE_PROBE
@@ -51,7 +53,7 @@ class AfeWakeWord;
 // retain the allocation until PlayStreamingPcm returns, including on failure.
 struct AudioPcmStream {
     std::atomic<std::size_t> available_samples{0};
-    std::atomic<bool> finished{false}, cancelled{false};
+    std::atomic<bool> finished{false}, cancelled{false}, interrupted{false};
     std::atomic<std::int64_t> started_us{0}, done_us{0};
     std::atomic<std::uint32_t> underruns{0};
 };
@@ -116,6 +118,10 @@ public:
     void CancelQuestionStream(uint32_t request_id);
     // Active capture is cancelled, but kept alive until its producer stops.
     bool ReleaseQuestionStream(uint32_t request_id);
+    std::shared_ptr<companion_question::QuestionStream> BeginBargeIn(uint32_t request_id, AudioPcmStream& playback);
+    // Synchronously detaches playback. Preserve only an already accepted
+    // utterance when keep_capture=true; otherwise stop the mic producer.
+    void EndBargeIn(uint32_t request_id, bool keep_capture = false);
 #endif
 #if CONFIG_COMPANION_GEMINI_VOICE_PROBE
     bool PlayDiagnosticPcm(const int16_t* pcm, size_t samples, uint32_t& played);
@@ -144,6 +150,7 @@ private:
 #if CONFIG_COMPANION_GEMINI_VOICE_PROBE
     bool diagnostic_playback_ = false;
     bool diagnostic_error_ = false;
+    bool diagnostic_stop_ = false;
     bool diagnostic_abandoned_ = false;
     uint32_t diagnostic_written_ = 0;
 #endif
@@ -167,7 +174,9 @@ private:
 #endif
 #if CONFIG_COMPANION_FOLLOWUP
     std::shared_ptr<companion_question::QuestionStream> question_stream_;
+    std::shared_ptr<BargeInCapture> barge_in_;
     void RunQuestionStream();
+    void RunBargeIn();
 #endif
     void RunLocalCapture();
 #endif

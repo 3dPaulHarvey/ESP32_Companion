@@ -46,5 +46,5 @@ void AudioCodec::Start() {
         ESP_ERROR_CHECK(i2s_channel_enable(rx_handle_));
     }
 
-    ESP_LOGI(TAG, "Audio codec started");
+    ESP_LOGI(TAG, "Audio codec started; output_volume=%d", output_volume_);
 }

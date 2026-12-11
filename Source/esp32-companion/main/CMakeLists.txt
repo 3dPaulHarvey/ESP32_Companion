@@ -37,6 +37,9 @@ if(CONFIG_COMPANION_FOLLOWUP)
     list(APPEND SOURCES "companion/gemini_conversation.cc" "companion/question_stream.cc"
         "../tests/companion_followup_policy_test.cpp" "../tests/companion_transport_policy_test.cpp"
         "../tests/companion_endpoint_policy_test.cpp" "../tests/companion_live_session_policy_test.cpp"
+        "../tests/companion_barge_protocol_policy_test.cpp"
+        "../tests/companion_conversation_metrics_policy_test.cpp"
+        "../tests/companion_barge_in_policy_test.cpp"
         "../tests/companion_audio_stream_policy_test.cpp")
 endif()
 if(CONFIG_COMPANION_STANDALONE)
@@ -44,6 +47,9 @@ if(CONFIG_COMPANION_STANDALONE)
 endif()
 if(COMPANION_QUESTION_FIXTURE)
     list(APPEND SOURCES "companion/question_fixture.cc")
+    if(CONFIG_COMPANION_STANDALONE)
+        list(APPEND SOURCES "companion/barge_in_fixture.cc")
+    endif()
 endif()
 
 # A stale menuconfig must not silently select an incompatible flash layout.

@@ -8,7 +8,17 @@
 namespace companion_session {
 inline constexpr std::string_view kModel = "models/gemini-3.8-live";
 inline constexpr std::string_view kWebSocket = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained";
+inline constexpr std::string_view kVoiceBridgeWebSocket = "wss://esp32-companion-control.stiener.workers.dev/device/voice";
 inline constexpr std::size_t kBodyLimit = 16384;
+
+enum class Endpoint { Gemini, VoiceBridge };
+constexpr const char* Host(Endpoint endpoint) {
+    switch (endpoint) {
+        case Endpoint::Gemini: return "generativelanguage.googleapis.com";
+        case Endpoint::VoiceBridge: return "esp32-companion-control.stiener.workers.dev";
+    }
+    return nullptr;
+}
 
 // A successful network time sync remains useful across nearby conversations.
 // Bound its age by monotonic time and reject wall-clock adjustments before
@@ -77,6 +87,7 @@ struct SessionMetadata {
     std::size_t temporary_bytes = 0;
     int start_in_seconds = 0;
     int expires_in_seconds = 0;
+    Endpoint endpoint = Endpoint::Gemini;
 };
 
 struct SessionDiagnostics {
@@ -131,6 +142,7 @@ constexpr bool ValidateSession(std::string_view body, std::int64_t now_ms,
     if (!json.Take('{')) return reject("invalid_json");
     unsigned seen = 0;
     std::string_view temporary, expires, starts;
+    Endpoint endpoint = Endpoint::Gemini;
     for (int i = 0; i < 5; ++i) {
         if (i && !json.Take(',')) return reject("invalid_json");
         std::string_view key, value;
@@ -140,7 +152,12 @@ constexpr bool ValidateSession(std::string_view body, std::int64_t now_ms,
         else if (key == "model") { bit = 2; if (value != kModel) return reject("wrong_model"); }
         else if (key == "expires_at") { bit = 4; expires = value; }
         else if (key == "new_session_expires_at") { bit = 8; starts = value; }
-        else if (key == "websocket_url") { bit = 16; if (value != kWebSocket) return reject("wrong_endpoint"); }
+        else if (key == "websocket_url") {
+            bit = 16;
+            if (value == kWebSocket) endpoint = Endpoint::Gemini;
+            else if (value == kVoiceBridgeWebSocket) endpoint = Endpoint::VoiceBridge;
+            else return reject("wrong_endpoint");
+        }
         else return reject("unknown_field");
         if (seen & bit) return reject("duplicate_field");
         seen |= bit;
@@ -161,6 +178,7 @@ constexpr bool ValidateSession(std::string_view body, std::int64_t now_ms,
     result.temporary_bytes = temporary.size();
     result.start_in_seconds = static_cast<int>((start_ms - now_ms) / 1000);
     result.expires_in_seconds = static_cast<int>((expire_ms - now_ms) / 1000);
+    result.endpoint = endpoint;
     // This view is valid only while the caller owns the response buffer.
     if (borrowed_temporary) *borrowed_temporary = temporary;
     if (diagnostics) diagnostics->reason = "verified";

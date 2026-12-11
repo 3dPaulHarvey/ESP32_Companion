@@ -16,7 +16,44 @@
 #endif
 #if CONFIG_COMPANION_FOLLOWUP
 #include "companion/speech_endpoint_policy.h"
+#include "companion/barge_in_policy.h"
+#include <esp_aec.h>
 #include <esp_vad.h>
+
+struct BargeInCapture {
+    std::shared_ptr<companion_question::QuestionStream> stream;
+    // Access only while holding AudioService::local_capture_mutex_.
+    AudioPcmStream* playback = nullptr;
+    aec_handle_t* aec = nullptr;
+    vad_handle_t vad = nullptr;
+    int16_t* aligned = nullptr;
+    unsigned frame_samples = 0;
+    int16_t mic[240]{}, reference[240]{}, vad_frame[320]{};
+    bool Initialize() {
+        // VOIP mode includes nonlinear residual echo suppression; the pinned
+        // 2.3.1 library does not provide the newer FD modes.
+        aec = aec_create(16000, 4, 1, AEC_MODE_VOIP_LOW_COST);
+        if (!aec) return false;
+        frame_samples = aec_get_chunksize(aec);
+        if (!frame_samples || frame_samples > 512) return false;
+        aligned = static_cast<int16_t*>(heap_caps_aligned_alloc(16,
+            frame_samples * 3 * sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        vad = vad_create(VAD_MODE_3);
+        return aligned && vad;
+    }
+    void ReleaseDsp() {
+        if (aec) { aec_destroy(aec); aec = nullptr; }
+        if (vad) { vad_destroy(vad); vad = nullptr; }
+        if (aligned) {
+            std::fill(aligned, aligned + frame_samples * 3, 0);
+            heap_caps_free(aligned); aligned = nullptr;
+        }
+        std::fill(mic, mic + 240, 0);
+        std::fill(reference, reference + 240, 0);
+        std::fill(vad_frame, vad_frame + 320, 0);
+    }
+    ~BargeInCapture() { ReleaseDsp(); }
+};
 #endif
 
 #define RATE_CVT_CFG(_src_rate, _dest_rate, _channel)        \
@@ -71,7 +108,7 @@ void AudioService::Start() {
     xEventGroupClearBits(event_group_, AS_EVENT_LOCAL_CAPTURE_RUNNING);
 #endif
 #if CONFIG_COMPANION_FOLLOWUP
-    xEventGroupClearBits(event_group_, AS_EVENT_QUESTION_STREAM_RUNNING);
+    xEventGroupClearBits(event_group_, AS_EVENT_QUESTION_STREAM_RUNNING | AS_EVENT_BARGE_IN_RUNNING);
 #endif
     ESP_ERROR_CHECK(xTaskCreatePinnedToCore([](void* arg) {
         static_cast<AudioService*>(arg)->AudioInputTask();
@@ -142,12 +179,16 @@ void AudioService::AudioInputTask() {
         input_mask |= AS_EVENT_LOCAL_CAPTURE_RUNNING;
 #endif
 #if CONFIG_COMPANION_FOLLOWUP
-        input_mask |= AS_EVENT_QUESTION_STREAM_RUNNING;
+        input_mask |= AS_EVENT_QUESTION_STREAM_RUNNING | AS_EVENT_BARGE_IN_RUNNING;
 #endif
         EventBits_t bits = xEventGroupWaitBits(event_group_, input_mask,
             pdFALSE, pdFALSE, portMAX_DELAY);
 
 #if CONFIG_COMPANION_FOLLOWUP
+        if (bits & AS_EVENT_BARGE_IN_RUNNING) {
+            RunBargeIn();
+            continue;
+        }
         if (bits & AS_EVENT_QUESTION_STREAM_RUNNING) {
             RunQuestionStream();
             continue;
@@ -186,7 +227,7 @@ void AudioService::AudioInputTask() {
 bool AudioService::BeginLocalCapture(uint32_t request_id, bool retain_question) {
     std::lock_guard<std::mutex> lock(local_capture_mutex_);
 #if CONFIG_COMPANION_FOLLOWUP
-    if (question_stream_) return false;
+    if (question_stream_ || (barge_in_ && !barge_in_->stream->finished.load(std::memory_order_acquire))) return false;
 #endif
 #if CONFIG_COMPANION_GEMINI_QUESTION_PROBE
     if (question_audio_) return false;
@@ -410,6 +451,7 @@ bool AudioService::BeginQuestionStream(uint32_t request_id) {
     if (!request_id || IsDiagnosticPcmBusy()) return false;
     std::lock_guard<std::mutex> lock(local_capture_mutex_);
     if (codec_ == nullptr || local_capture_requested_ || local_capture_result_ready_ || question_audio_ || question_stream_ ||
+        (barge_in_ && !barge_in_->stream->finished.load(std::memory_order_acquire)) ||
         codec_->input_sample_rate() != 16000 || codec_->input_channels() != 1 ||
         (xEventGroupGetBits(event_group_) & AS_EVENT_WAKE_WORD_RUNNING)) return false;
     try {
@@ -430,6 +472,7 @@ bool AudioService::BeginQuestionStreamFixture(uint32_t request_id, const int16_t
     if (!request_id || IsDiagnosticPcmBusy()) return false;
     std::lock_guard<std::mutex> lock(local_capture_mutex_);
     if (local_capture_requested_ || local_capture_result_ready_ || question_audio_ || question_stream_ ||
+        (barge_in_ && !barge_in_->stream->finished.load(std::memory_order_acquire)) ||
         (xEventGroupGetBits(event_group_) & AS_EVENT_WAKE_WORD_RUNNING)) return false;
     auto stream = companion_question::QuestionStream::FromFixture(request_id, pcm, samples);
     if (!stream) return false;
@@ -515,17 +558,181 @@ void AudioService::CancelQuestionStream(uint32_t request_id) {
     std::lock_guard<std::mutex> lock(local_capture_mutex_);
     if (question_stream_ && question_stream_->request() == request_id)
         question_stream_->cancelled.store(true, std::memory_order_release);
+    if (barge_in_ && barge_in_->stream->request() == request_id) {
+        // Use the same lock as speech acceptance: no later microphone frame
+        // can touch a playback owner after its capture has been cancelled.
+        barge_in_->playback = nullptr;
+        if (!barge_in_->stream->finished.load(std::memory_order_acquire))
+            barge_in_->stream->cancelled.store(true, std::memory_order_release);
+    }
 }
 
 bool AudioService::ReleaseQuestionStream(uint32_t request_id) {
     std::lock_guard<std::mutex> lock(local_capture_mutex_);
-    if (!question_stream_ || question_stream_->request() != request_id) return true;
-    if (!question_stream_->finished.load(std::memory_order_acquire)) {
-        question_stream_->cancelled.store(true, std::memory_order_release);
-        return false;
+    if (question_stream_ && question_stream_->request() == request_id) {
+        if (!question_stream_->finished.load(std::memory_order_acquire)) {
+            question_stream_->cancelled.store(true, std::memory_order_release);
+            return false;
+        }
+        question_stream_.reset();
     }
-    question_stream_.reset();
+    if (barge_in_ && barge_in_->stream->request() == request_id) {
+        barge_in_->playback = nullptr;
+        if (!barge_in_->stream->finished.load(std::memory_order_acquire)) {
+            barge_in_->stream->cancelled.store(true, std::memory_order_release);
+            return false;
+        }
+        // The producer publishes finished only after closing DMA capture and
+        // releasing DSP storage. Drop the service's last retention now; the
+        // stream securely erases PCM when its remaining network owner exits.
+        barge_in_.reset();
+    }
     return true;
+}
+
+std::shared_ptr<companion_question::QuestionStream> AudioService::BeginBargeIn(uint32_t request_id, AudioPcmStream& playback) {
+    std::lock_guard<std::mutex> lock(local_capture_mutex_);
+    if (!request_id || !codec_ || codec_->input_sample_rate() != 16000 || codec_->output_sample_rate() != 24000 ||
+        local_capture_requested_ || local_capture_result_ready_ || question_audio_ ||
+        (question_stream_ && !question_stream_->finished.load(std::memory_order_acquire)) ||
+        (barge_in_ && !barge_in_->stream->finished.load(std::memory_order_acquire)) ||
+        (xEventGroupGetBits(event_group_) & AS_EVENT_WAKE_WORD_RUNNING)) {
+        ESP_LOGW("BargeIn", "DISABLED reason=capture_busy_or_format");
+        return nullptr;
+    }
+    std::shared_ptr<BargeInCapture> capture;
+    try {
+        capture = std::make_shared<BargeInCapture>();
+        capture->stream = std::make_shared<companion_question::QuestionStream>(request_id);
+    } catch (const std::bad_alloc&) {
+        ESP_LOGW("BargeIn", "DISABLED reason=allocation_failed");
+        return nullptr;
+    }
+    if (!capture->stream->ready() || !capture->Initialize() || !codec_->BeginDuplexCapture()) {
+        ESP_LOGW("BargeIn", "DISABLED reason=aec_or_reference_allocation_failed internal_free=%u",
+            static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
+        return nullptr;
+    }
+    capture->playback = &playback;
+    barge_in_ = capture;
+    xEventGroupSetBits(event_group_, AS_EVENT_BARGE_IN_RUNNING);
+    ESP_LOGI("BargeIn", "ARM request=%lu aec=voip_low_cost frame_samples=%u reference=dma trigger_ms=200 pre_roll_ms=320",
+        static_cast<unsigned long>(request_id), capture->frame_samples);
+    return capture->stream;
+}
+
+void AudioService::EndBargeIn(uint32_t request_id, bool keep_capture) {
+    std::lock_guard<std::mutex> lock(local_capture_mutex_);
+    if (!barge_in_ || barge_in_->stream->request() != request_id) return;
+    auto& capture = *barge_in_;
+    // Acceptance and pointer access are serialized here, closing the race
+    // between normal playback completion and the final microphone decision.
+    capture.playback = nullptr;
+    if (capture.stream->finished.load(std::memory_order_acquire)) return;
+    if (!keep_capture || !capture.stream->speech_started.load(std::memory_order_acquire))
+        capture.stream->cancelled.store(true, std::memory_order_release);
+}
+
+void AudioService::RunBargeIn() {
+    std::shared_ptr<BargeInCapture> capture;
+    {
+        std::lock_guard<std::mutex> lock(local_capture_mutex_);
+        capture = barge_in_;
+    }
+    if (!capture) { xEventGroupClearBits(event_group_, AS_EVENT_BARGE_IN_RUNNING); return; }
+    auto& stream = *capture->stream;
+    auto& result = stream.result;
+    companion_barge::Gate gate;
+    companion_audio::QuestionPublisher publisher(stream.pcm_, companion_question::QuestionStream::kCapacitySamples,
+        stream.PreRoll(), companion_question::QuestionStream::kPreRollSamples);
+    const auto started = esp_timer_get_time();
+    const auto deadline = started + 42000000;
+    uint64_t raw_squares = 0, ref_squares = 0, clean_squares = 0;
+    unsigned raw_samples = 0, aec_used = 0, vad_used = 0;
+    int64_t last_speech = 0;
+    result.reason = "monitoring";
+    stream.recording_started_us.store(started, std::memory_order_release);
+    bool healthy = true;
+    while (healthy && !gate.finished()) {
+        if (stream.cancelled.load(std::memory_order_acquire)) { result.reason = "cancelled"; break; }
+        if (esp_timer_get_time() >= deadline) { result.reason = "capture_timeout"; break; }
+        size_t received = 0;
+        const auto error = codec_->ReadDuplexCapture(capture->mic, capture->reference, 240, received, 100);
+        if (error == ESP_ERR_TIMEOUT && !received) continue;
+        if (error != ESP_OK || received != 240) { result.reason = "reference_discontinuity"; break; }
+        raw_samples += received;
+        for (unsigned i = 0; i < received && healthy && !gate.finished(); ++i) {
+            const int64_t raw = capture->mic[i], reference = capture->reference[i];
+            raw_squares += raw * raw; ref_squares += reference * reference;
+            capture->aligned[aec_used] = capture->mic[i];
+            capture->aligned[capture->frame_samples + aec_used] = capture->reference[i];
+            if (++aec_used != capture->frame_samples) continue;
+            aec_used = 0;
+            auto* cleaned = capture->aligned + capture->frame_samples * 2;
+            aec_process(capture->aec, capture->aligned, capture->aligned + capture->frame_samples, cleaned);
+            for (unsigned sample = 0; sample < capture->frame_samples && healthy && !gate.finished(); ++sample) {
+                capture->vad_frame[vad_used++] = cleaned[sample];
+                if (vad_used != companion_barge::kFrameSamples) continue;
+                vad_used = 0;
+                const bool speech = vad_process(capture->vad, capture->vad_frame, 16000, 20) == VAD_SPEECH;
+                if (speech) last_speech = esp_timer_get_time();
+                const auto decision = gate.Feed(speech);
+                result.captured_samples += 320;
+                for (const int value : capture->vad_frame) {
+                    const unsigned magnitude = value < 0 ? -value : value;
+                    result.peak = std::max(result.peak, magnitude);
+                    if (value == -32768 || value == 32767) ++result.clipped;
+                    clean_squares += static_cast<uint64_t>(static_cast<int64_t>(value) * value);
+                }
+                if (decision == companion_barge::Decision::SpeechStarted) {
+                    std::lock_guard<std::mutex> lock(local_capture_mutex_);
+                    if (!capture->playback || stream.cancelled.load(std::memory_order_acquire)) {
+                        result.reason = "cancelled"; healthy = false; break;
+                    }
+                    if (!publisher.Feed(capture->vad_frame, 320, true)) { result.reason = "capture_limit"; healthy = false; break; }
+                    stream.available_samples.store(publisher.published(), std::memory_order_release);
+                    stream.speech_started.store(true, std::memory_order_release);
+                    capture->playback->interrupted.store(true, std::memory_order_release);
+                    audio_queue_cv_.notify_all();
+                    ESP_LOGI("BargeIn", "SPEECH request=%lu pre_roll_samples=%u mono_us=%s",
+                        static_cast<unsigned long>(stream.request()), static_cast<unsigned>(publisher.published()),
+                        companion_log::Decimal(esp_timer_get_time()).data());
+                } else {
+                    if (!publisher.Feed(capture->vad_frame, 320, gate.accepted())) { result.reason = "capture_limit"; healthy = false; break; }
+                    if (publisher.published()) stream.available_samples.store(publisher.published(), std::memory_order_release);
+                }
+                if (gate.finished()) {
+                    result.success = true;
+                    result.reason = decision == companion_barge::Decision::Timeout ? "monitor_timeout" :
+                        decision == companion_barge::Decision::Limit ? "utterance_limit" : "speech_end";
+                    if (gate.accepted()) stream.speech_end_us.store(last_speech, std::memory_order_release);
+                }
+            }
+        }
+    }
+    codec_->EndDuplexCapture();
+    publisher.Seal();
+    std::fill(stream.PreRoll(), stream.PreRoll() + companion_question::QuestionStream::kPreRollSamples, 0);
+    capture->ReleaseDsp();
+    result.published_samples = publisher.published();
+    result.elapsed_ms = (esp_timer_get_time() - started) / 1000;
+    result.frames = gate.frames(); result.speech_frames = gate.speech_frames(); result.longest = gate.run();
+    result.endpoint = static_cast<unsigned>(gate.decision());
+    result.rms = result.captured_samples ? static_cast<unsigned>(std::sqrt(static_cast<double>(clean_squares) / result.captured_samples)) : 0;
+    const unsigned raw_rms = raw_samples ? static_cast<unsigned>(std::sqrt(static_cast<double>(raw_squares) / raw_samples)) : 0;
+    const unsigned ref_rms = raw_samples ? static_cast<unsigned>(std::sqrt(static_cast<double>(ref_squares) / raw_samples)) : 0;
+    {
+        std::lock_guard<std::mutex> lock(local_capture_mutex_);
+        capture->playback = nullptr;
+        if (stream.cancelled.load(std::memory_order_acquire) && (result.success || !std::strcmp(result.reason, "monitoring"))) {
+            result.success = false; result.reason = "cancelled";
+        }
+        ESP_LOGI("BargeIn", "CAPTURE request=%lu success=%d reason=%s accepted=%d samples=%u elapsed_ms=%u raw_rms=%u ref_rms=%u clean_rms=%u peak=%u clipped=%u",
+            static_cast<unsigned long>(stream.request()), result.success, result.reason, stream.speech_started.load(),
+            result.published_samples, result.elapsed_ms, raw_rms, ref_rms, result.rms, result.peak, result.clipped);
+        xEventGroupClearBits(event_group_, AS_EVENT_BARGE_IN_RUNNING);
+        stream.finished.store(true, std::memory_order_release);
+    }
 }
 
 void AudioService::RunQuestionStream() {
@@ -540,7 +747,7 @@ void AudioService::RunQuestionStream() {
     using companion_endpoint::Decision;
     companion_endpoint::Policy endpoint;
     const auto started = esp_timer_get_time();
-    const auto deadline = started + 12500000;
+    const auto deadline = started + static_cast<std::int64_t>(companion_endpoint::kCaptureDeadlineMs) * 1000;
     std::int64_t last_speech_us = 0;
     struct Vad {
         vad_handle_t handle = vad_create(VAD_MODE_3);
@@ -576,8 +783,9 @@ void AudioService::RunQuestionStream() {
 #if CONFIG_COMPANION_STANDALONE
                 local_capture_recording_id_.store(stream->request());
 #endif
-                ESP_LOGI("QuestionStream", "RECORDING request=%lu max_ms=10000 quiet_ms=4000 silence_ms=600",
-                    static_cast<unsigned long>(stream->request()));
+                ESP_LOGI("QuestionStream", "RECORDING request=%lu max_ms=%u quiet_ms=%u silence_ms=%u",
+                    static_cast<unsigned long>(stream->request()), companion_endpoint::kMaximumDurationMs,
+                    companion_endpoint::kQuietMs, companion_endpoint::kSilenceMs);
             }
             for (std::size_t i = 0; i < received; ++i) frame[frame_used++] = microphone_pcm::Convert(raw.data[i], companion_capture::kPcmShift);
             if (frame_used != 320) continue;
@@ -643,7 +851,7 @@ void AudioService::AudioOutputTask() {
         audio_playback_queue_.pop_front();
         output_in_progress_ = true;
 #if CONFIG_COMPANION_GEMINI_VOICE_PROBE
-        const bool diagnostic_can_write = !diagnostic_error_;
+        const bool diagnostic_can_write = !diagnostic_error_ && !diagnostic_stop_;
 #endif
         audio_queue_cv_.notify_all();
         lock.unlock();
@@ -655,7 +863,7 @@ void AudioService::AudioOutputTask() {
             std::fill(task->pcm.begin(), task->pcm.end(), 0);
             lock.lock();
             if (!task->diagnostic_silence) diagnostic_written_ += written;
-            if (error != ESP_OK || written != task->pcm.size()) diagnostic_error_ = true;
+            if (diagnostic_can_write && (error != ESP_OK || written != task->pcm.size())) diagnostic_error_ = true;
             lock.unlock();
         } else
 #endif
@@ -908,6 +1116,7 @@ bool AudioService::IsIdle() {
         }
 #if CONFIG_COMPANION_FOLLOWUP
         if (question_stream_ && !question_stream_->finished.load(std::memory_order_acquire)) return false;
+        if (barge_in_ && !barge_in_->stream->finished.load(std::memory_order_acquire)) return false;
 #endif
     }
 #endif
@@ -926,11 +1135,11 @@ bool AudioService::IsDiagnosticPcmBusy() {
 
 bool AudioService::PlayDiagnosticPcm(const int16_t* pcm, size_t samples, uint32_t& played) {
     played = 0;
-    if (!pcm || !samples || samples > 24000 * 10 || codec_->output_sample_rate() != 24000 || codec_->output_channels() != 1) return false;
+    if (!pcm || !samples || samples > 24000 * 20 || codec_->output_sample_rate() != 24000 || codec_->output_channels() != 1) return false;
     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
     if (diagnostic_playback_ || output_in_progress_ || decode_in_progress_ ||
         !audio_decode_queue_.empty() || !audio_playback_queue_.empty()) return false;
-    diagnostic_playback_ = true; diagnostic_error_ = false; diagnostic_written_ = 0;
+    diagnostic_playback_ = true; diagnostic_error_ = false; diagnostic_stop_ = false; diagnostic_written_ = 0;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(samples / 24 + 2000);
     size_t offset = 0;
     // 80 ms of trailing silence exceeds this board's 60 ms DMA capacity.
@@ -974,17 +1183,17 @@ bool AudioService::PlayStreamingPcm(const int16_t* pcm, size_t capacity_samples,
         ~CompletionTime() { stream.done_us.store(esp_timer_get_time(), std::memory_order_release); }
     } completion{stream};
     stream.done_us.store(0, std::memory_order_relaxed);
-    if (!pcm || !capacity_samples || capacity_samples > 24000 * 10 || !codec_ ||
+    if (!pcm || !capacity_samples || capacity_samples > 24000 * 20 || !codec_ ||
         codec_->output_sample_rate() != 24000 || codec_->output_channels() != 1) return false;
     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
     if (diagnostic_playback_ || output_in_progress_ || decode_in_progress_ ||
         !audio_decode_queue_.empty() || !audio_playback_queue_.empty()) return false;
-    diagnostic_playback_ = true; diagnostic_error_ = false; diagnostic_written_ = 0;
+    diagnostic_playback_ = true; diagnostic_error_ = false; diagnostic_stop_ = false; diagnostic_written_ = 0;
     stream.started_us.store(0, std::memory_order_relaxed);
     stream.underruns.store(0, std::memory_order_relaxed);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     auto stopped = [&]() {
-        return diagnostic_error_ || stream.cancelled.load(std::memory_order_acquire) ||
+        return diagnostic_error_ || stream.cancelled.load(std::memory_order_acquire) || stream.interrupted.load(std::memory_order_acquire) ||
             std::chrono::steady_clock::now() >= deadline;
     };
     // Small responses may finish before the prebuffer is full. Longer ones
@@ -1023,7 +1232,8 @@ bool AudioService::PlayStreamingPcm(const int16_t* pcm, size_t capacity_samples,
         stalled = false;
         audio_queue_cv_.notify_all();
     }
-    if (stopped() || !prefix.consumed()) diagnostic_error_ = true;
+    if (stream.cancelled.load(std::memory_order_acquire) || std::chrono::steady_clock::now() >= deadline ||
+        (!prefix.consumed() && !stream.interrupted.load(std::memory_order_acquire))) diagnostic_error_ = true;
     // Flush the same 80 ms tail as the complete-buffer diagnostic path. This
     // happens once at EOF, never between incoming chunks or on cancellation.
     for (unsigned tail = 0; tail < 1920 && !stopped(); tail += 480) {
@@ -1043,15 +1253,23 @@ bool AudioService::PlayStreamingPcm(const int16_t* pcm, size_t capacity_samples,
     }
     while (!stopped() && (!audio_playback_queue_.empty() || output_in_progress_))
         audio_queue_cv_.wait_for(lock, std::chrono::milliseconds(10));
-    if (stopped()) diagnostic_error_ = true;
-    if (diagnostic_error_) {
+    if (stream.cancelled.load(std::memory_order_acquire) || std::chrono::steady_clock::now() >= deadline) diagnostic_error_ = true;
+    if (diagnostic_error_ || stream.interrupted.load(std::memory_order_acquire)) {
+        diagnostic_stop_ = true;
         for (auto& task : audio_playback_queue_) std::fill(task->pcm.begin(), task->pcm.end(), 0);
         audio_playback_queue_.clear();
         audio_queue_cv_.notify_all();
         audio_queue_cv_.wait_for(lock, std::chrono::milliseconds(500), [this]() { return !output_in_progress_; });
+        if (!output_in_progress_) {
+            lock.unlock();
+            const auto flushed = codec_->FlushPlayback();
+            lock.lock();
+            if (flushed != ESP_OK) diagnostic_error_ = true;
+        }
     }
     played = diagnostic_written_;
-    const bool success = !diagnostic_error_ && !output_in_progress_ && played == prefix.consumed();
+    const bool interrupted = stream.interrupted.load(std::memory_order_acquire) && !stream.cancelled.load(std::memory_order_acquire);
+    const bool success = !diagnostic_error_ && !output_in_progress_ && (interrupted || played == prefix.consumed());
     diagnostic_abandoned_ = output_in_progress_;
     if (!diagnostic_abandoned_) diagnostic_playback_ = false;
     return success;

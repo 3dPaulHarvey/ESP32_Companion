@@ -6,7 +6,7 @@ Assessment dated **2026-11-21**. Both services are on their **Free tiers**, as c
 
 A fresh conversation normally makes one Cloudflare Worker request and one Durable Object admission call to obtain a temporary Gemini credential. Voice audio travels directly between the ESP32 and Gemini. Follow-up questions reuse the Gemini connection without another Cloudflare session request.
 
-The normal firmware permits up to eight answers, 30 seconds idle, or two minutes total per connection. Question capture and reply playback are each bounded to ten seconds. Local wake listening outside a cloud session does not contact Gemini. Quiet input is filtered locally, but an open Gemini connection's provider-side listening usage has not been measured.
+The normal firmware has no turn-count cap, closes after 30 seconds idle, and has a four-minute local lifetime per connection. Initial and follow-up speech may start within ten seconds; accepted question PCM and reply playback are each bounded to ten seconds. Local wake listening outside a cloud session does not contact Gemini. Quiet input is filtered locally, but an open Gemini connection's provider-side listening usage has not been measured.
 
 The shared Worker admission limit is ten authenticated control requests per rolling minute. This is not an account-wide quota or billing cap: health checks, rejected requests and diagnostics also consume Worker requests.
 

@@ -21,6 +21,16 @@ public:
 #if CONFIG_COMPANION_GEMINI_VOICE_PROBE
     virtual esp_err_t WriteDiagnosticPcm(const int16_t* data, size_t samples,
                                         size_t& written, uint32_t timeout_ms) = 0;
+    // Called only after the output worker has stopped writing. Clears DMA too.
+    virtual esp_err_t FlushPlayback() = 0;
+#endif
+#if CONFIG_COMPANION_FOLLOWUP
+    virtual bool BeginDuplexCapture() = 0;
+    virtual void EndDuplexCapture() = 0;
+    // Returns one timestamp-aligned 15 ms mic/reference pair. The reference
+    // comes from actual DMA output after volume conversion, resampled to 16k.
+    virtual esp_err_t ReadDuplexCapture(int16_t* mic, int16_t* reference,
+                                       size_t capacity, size_t& samples, uint32_t timeout_ms) = 0;
 #endif
 #if CONFIG_COMPANION_HARDWARE_DIAGNOSTICS
     // Exact-count, finite-wait path for local microphone capture.
@@ -46,7 +56,7 @@ protected:
 
     int input_sample_rate_ = 0;
     int output_sample_rate_ = 0;
-    int output_volume_ = 70;
+    int output_volume_ = 100;
 
     virtual int Read(int16_t* dest, int samples) = 0;
     virtual int Write(const int16_t* data, int samples) = 0;

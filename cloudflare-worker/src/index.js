@@ -15,6 +15,98 @@ const geminiTokenUrl = "https://generativelanguage.googleapis.com/v1beta/auth_to
 const geminiWebSocketUrl = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained";
 const geminiModel = "models/gemini-3.8-live";
 const providerTimeoutMs = 10000;
+const defaultSystemInstruction = "You are a friendly robot companion. Speak English and keep replies to one or two short sentences.";
+// Keep private character text in a Worker Secret, within its 5 KB value limit.
+const characterInstructionByteLimit = 5000;
+const voiceWebSocketUrl = "wss://esp32-companion-control.stiener.workers.dev/device/voice";
+
+function voiceBridgeConfig(env) {
+  const value = env?.VOICE_BRIDGE_URL;
+  const token = env?.VOICE_BRIDGE_TOKEN;
+  if (value === undefined && token === undefined) return undefined;
+  if (typeof value !== "string" || typeof token !== "string" || !/^[0-9a-f]{64}$/.test(token) ||
+      token === env?.DEVICE_AUTH_TOKEN) return null;
+  try {
+    const url = new URL(value);
+    // The configured origin owns both fixed routes. Never accept a client URL,
+    // credentials, a redirect target, or a path that can change their meaning.
+    if (url.protocol !== "https:" || url.username || url.password || url.port ||
+        url.pathname !== "/" || url.search || url.hash ||
+        (value !== url.origin && value !== `${url.origin}/`) ||
+        !/^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$/.test(url.hostname) ||
+        url.hostname.endsWith(".localhost")) return null;
+    return { origin: url.origin, token };
+  } catch {
+    return null;
+  }
+}
+
+async function registerVoiceSession(bridge, session, headers) {
+  const signal = AbortSignal.timeout(providerTimeoutMs);
+  try {
+    const response = await fetch(`${bridge.origin}/sessions`, {
+      method: "POST", redirect: "manual", signal,
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${bridge.token}` },
+      body: JSON.stringify(session),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      return Response.json({ error: "voice_bridge_unavailable" }, { status: 503, headers });
+    }
+    const result = await readProviderJson(response);
+    if (!result || Object.keys(result).length !== 1 || typeof result.ticket !== "string" ||
+        !/^[0-9a-f]{64}$/.test(result.ticket) || result.ticket === bridge.token ||
+        result.ticket === session.token) throw new Error("Invalid voice ticket");
+    // The desktop receives only the constrained Gemini token; the device
+    // receives only a one-use bridge ticket. Neither receives the API key.
+    return Response.json({ ...session, token: result.ticket, websocket_url: voiceWebSocketUrl }, { headers });
+  } catch {
+    return Response.json({ error: signal.aborted ? "voice_bridge_timeout" : "voice_bridge_unavailable" }, {
+      status: signal.aborted ? 504 : 503, headers,
+    });
+  }
+}
+
+async function proxyVoice(request, env, headers) {
+  if (request.method !== "GET") {
+    return Response.json({ error: "method_not_allowed" }, { status: 405, headers: { ...headers, Allow: "GET" } });
+  }
+  if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+    return Response.json({ error: "websocket_required" }, { status: 426, headers: { ...headers, Upgrade: "websocket" } });
+  }
+  const query = new URL(request.url).searchParams;
+  const ticket = query.get("access_token");
+  if ([...query].length !== 1 || !ticket || !/^[0-9a-f]{64}$/.test(ticket)) {
+    return Response.json({ error: "unauthorized" }, { status: 401, headers });
+  }
+  const bridge = voiceBridgeConfig(env);
+  if (!bridge) return Response.json({ error: "service_unavailable" }, { status: 503, headers });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), providerTimeoutMs);
+  try {
+    const response = await fetch(`${bridge.origin}/voice?access_token=${ticket}`, {
+      redirect: "manual", signal: controller.signal,
+      // Workers creates the protocol handshake headers. Do not forward device
+      // credentials, cookies, origin overrides, or arbitrary request headers.
+      headers: { Upgrade: "websocket", Authorization: `Bearer ${bridge.token}` },
+    });
+    if (response.status !== 101 || !response.webSocket) {
+      await response.body?.cancel();
+      const status = response.status === 401 || response.status === 403 ? 401 : 503;
+      return Response.json({ error: status === 401 ? "unauthorized" : "voice_bridge_unavailable" }, { status, headers });
+    }
+    // Pass the socket through without accepting it or processing audio in the
+    // Worker. Strip all origin response headers, including cookies and errors.
+    return new Response(null, { status: 101, webSocket: response.webSocket, headers });
+  } catch {
+    return Response.json({ error: controller.signal.aborted ? "voice_bridge_timeout" : "voice_bridge_unavailable" }, {
+      status: controller.signal.aborted ? 504 : 503, headers,
+    });
+  } finally {
+    // Timeout covers the handshake only, never a healthy ongoing conversation.
+    clearTimeout(timer);
+  }
+}
 
 async function readProviderJson(response) {
   if (!response.headers.get("Content-Type")?.toLowerCase().startsWith("application/json") || !response.body) {
@@ -47,8 +139,18 @@ async function readProviderJson(response) {
 }
 
 async function createGeminiSession(env, headers) {
+  const bridge = voiceBridgeConfig(env);
+  if (bridge === null) return Response.json({ error: "service_unavailable" }, { status: 503, headers });
   const key = env?.GEMINI_API_KEY;
   if (typeof key !== "string" || key.length < 20 || key.length > 4096 || /\s/.test(key)) {
+    return Response.json({ error: "service_unavailable" }, { status: 503, headers });
+  }
+  const configuredInstruction = env?.CHARACTER_SYSTEM_INSTRUCTION;
+  const systemInstruction = configuredInstruction === undefined ? defaultSystemInstruction :
+    typeof configuredInstruction === "string" ? configuredInstruction.trim() : "";
+  if (!systemInstruction ||
+      (configuredInstruction !== undefined && encoder.encode(configuredInstruction).byteLength > characterInstructionByteLimit) ||
+      /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(systemInstruction)) {
     return Response.json({ error: "service_unavailable" }, { status: 503, headers });
   }
   const now = Date.now();
@@ -71,7 +173,7 @@ async function createGeminiSession(env, headers) {
           model: geminiModel,
           generationConfig: { responseModalities: ["AUDIO"], maxOutputTokens: 256 },
           systemInstruction: {
-            parts: [{ text: "You are a friendly robot companion. Speak English and keep replies to one or two short sentences." }],
+            parts: [{ text: systemInstruction }],
           },
           outputAudioTranscription: {},
         },
@@ -95,13 +197,15 @@ async function createGeminiSession(env, headers) {
     }
     // Provider bodies/errors and long-lived credentials must never be logged
     // or passed through. Only the temporary credential belongs in this reply.
-    return Response.json({
+    const session = {
       token,
       model: geminiModel,
       expires_at: expiresAt,
       new_session_expires_at: newSessionExpiresAt,
       websocket_url: geminiWebSocketUrl,
-    }, { headers });
+    };
+    if (bridge) return registerVoiceSession(bridge, session, headers);
+    return Response.json(session, { headers });
   } catch {
     return Response.json({ error: signal.aborted ? "provider_timeout" : "provider_unavailable" }, {
       status: signal.aborted ? 504 : 502, headers,
@@ -183,6 +287,8 @@ export default {
   async fetch(request, env) {
     const { pathname } = new URL(request.url);
     const headers = { "Cache-Control": "no-store", "X-Companion-Revision": "gemini-session-v1" };
+
+    if (pathname === "/device/voice") return proxyVoice(request, env, headers);
 
     if (pathname === "/device/check" || pathname === "/device/session") {
       if (request.method !== "POST") {

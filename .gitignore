@@ -3,6 +3,8 @@
 /logs/
 /.tools/
 /.wrangler/
+/private/
+/*_VOICE_LINES/
 **/__pycache__/
 *.pyc
 .env

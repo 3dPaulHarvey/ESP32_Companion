@@ -2,6 +2,148 @@
 
 Current firmware source is `Source/esp32-companion/`; new build artifacts use `esp32_companion` names. Earlier boot identities, model names, hashes, and archive paths below are historical observations and remain unchanged.
 
+## 2026-12-10 - GitHub publication checks
+
+Before publishing the accumulated live-conversation, character voice bridge,
+recovery supervisor and volume changes, reran the 15 C++ policy suites and 3
+runtime suites, 29 Worker tests, 9 desktop protocol tests, 18 Python voice bridge
+tests, 17 character voice tests, 14 live observer tests and 8 PowerShell bridge
+recovery assertions. All passed. The Worker deployment dry run passed. The
+standalone image check passed with 258 compiled assertions and the same volume
+100 image hash recorded below. No device flash or production service change was
+performed during publication checks.
+
+The Python voice bridge and character tests used the existing voice virtual
+environment. The observer tests used system Python, which has pyserial; the
+voice environment does not include it. Reviewed tracked and nonignored files
+for credentials and private voice material. Private configuration, reference
+recordings, logs, models and recovery artifacts remain outside the commit.
+
+## 2026-12-10 - Speaker volume 100
+
+Raised the output default from 80 to 100 at the user's request. Speech remains
+at full amplitude with no legacy `/ 2`. This adds 3.876 dB of digital gain over
+80; PCM16 converts safely to the full PCM32 slot range, and the echo reference
+still comes from actual scaled DMA output.
+
+Normal standalone build and preflash checks passed, including 258 compiled
+assertions. After the user reconnected USB, flashed the verified COM26 board and
+verified all written image hashes. App SHA256:
+`6a7420b968a8f4d162bf67435b92331f91d7f084a1ee3318b38d3155bbe32483`;
+size 1,966,352 bytes. The build is saved under
+`recovery/2026-12-10-volume100/`; the verified 80 setting remains available for
+rollback in `recovery/2026-12-10-volume80/`.
+
+Physical boot confirmed `output_volume=100`. A cloned greeting played 112,384
+samples (4.682 seconds), completed with a clean close handshake and returned to
+wake-ready. Source PCM had zero clipped samples. Evidence:
+`logs/volume100-hardware-greeting-summary.log`. This greeting verifies playback;
+audible distortion and acoustic barge-in were not independently rechecked at 100.
+
+## 2026-12-10 - Speaker volume 80 and full speech amplitude
+
+At the user's request, raised the default output volume from 70 to 80 and removed
+the legacy `/ 2` in `WriteDiagnosticPcm`. The live speech path now uses the same
+volume scaling as normal output. Combined speech amplitude rises by 2.6123x
+(8.34 dB) relative to the previous default; this is digital gain, not a measured
+acoustic loudness increase. The DMA-derived echo reference follows the actual
+scaled output, preserving its alignment. Microphone gain and speech timing were
+not modified. Startup now logs effective output volume for verification.
+
+The 15 policy suites, 3 runtime suites, normal standalone build and preflash
+checks passed (258 compiled assertions). Flashed COM26 with board identity and
+write-hash verification, preserving NVS. New app: 1,966,352 bytes, SHA256
+`bc598a99a25dee308cc7b58693b800fa0ab6d049212e73ce98d0f43a5a069e77`.
+Saved this build under `recovery/2026-12-10-volume80/`; the previous quieter image
+remains under `recovery/2026-12-09-character-voice/`.
+
+Physical boot confirmed `output_volume=80`. The cloud greeting completed with
+174,848 played samples (7.285 seconds), clean WebSocket close and wake-ready
+recovery. Its source PCM had zero clipped samples; this does not measure
+amplifier distortion. Evidence: `logs/volume80-hardware-greeting-summary.log`.
+The user subsequently confirmed louder, clear speech and working interruption.
+Live observation recorded accepted barge-in, interrupted playback, and a complete
+follow-up answer without speaker underruns. The observer was stopped after that
+confirmation; partial metadata is in
+`private/characters/azmo/volume80-live-observation.json`.
+
+## 2026-12-10 - Voice bridge recovery after Windows restart
+
+The reported wake -> ASK NOW -> WAIT -> READY failure was traced to both local
+voice processes being stopped after Windows restarted. System events show
+restarts around 00:47 and 00:51 Pacific; cloudflared's termination matches the
+first shutdown. The original trial had no logon startup task. Firmware begins
+capture while requesting a session; failed bridge admission cancels capture and
+enters the existing 30-second retry cooldown. WAIT was that cooldown, not
+continued speech processing.
+
+Restarted the PC voice service/tunnel and updated the Worker origin. The user
+confirmed normal answers. Physical observation then recorded four replies on
+one connection, with two accepted local interruptions and successful subsequent
+answers; output had no underruns or clipped samples. A fifth unintelligible
+utterance, identified by the user, uploaded completely but received no playable
+answer and reached the existing 30-second response timeout. No VAD, barge-in,
+firmware image, or timeout tuning was made on this evidence. Private reports are
+`private/characters/azmo/hardware-live-recovery-20261210-01.json` and `-02.json`.
+
+Installed the current-user, limited-interactive `ESP32 Companion Voice Bridge`
+scheduled task. It starts supervision 20 seconds after sign-in and has no task
+execution time limit. Adoption of the already active pair caused no redeployment.
+The controlled idle-tunnel-stop test exposed three Cloudflare quick-tunnel
+provisioning HTTP 429 failures; a later retry obtained a new tunnel, and the
+supervisor activated its new origin. The final deployed synthetic check passed:
+first PCM 3.250 seconds after input EOF, 9.389 seconds of cloned audio, and ticket
+replay rejected with HTTP 401. Evidence is in
+`private/characters/azmo/bridge-recovery-20261210-02/` and LocalAppData supervisor
+logs. The earlier restored-route three-turn check also passed active interruption
+and follow-up. Cloudflare provisioning availability remains an external dependency.
+
+Recovery was then hardened to retain each healthy component independently, save
+partial process state, and persist a five-minute local retry cooldown after a
+tunnel-provisioning 429. Eight offline recovery-policy checks passed. An
+idempotent start preserved the active PIDs and tunnel origin; reloading only the
+supervisor adopted the working pair without interrupting speech. No further
+tunnel-creation fault was injected. The scheduled task remains running.
+
+See [VOICE_BRIDGE.md](VOICE_BRIDGE.md) for automatic startup, manual pause/resume,
+and service status. Keep the PC awake and signed in for hosted cloned speech.
+
+## 2026-12-09 - Raw cloned voice changeover
+
+Deployed the optional personality instruction and authenticated PC voice bridge
+on `esp32-companion-control`. Gemini Live remains the conversation/input service;
+resident XTTS v2 replaces its native audio. Custom source DSP and pitch guard are
+omitted by user request. The private reference/profile bundle remains ignored.
+
+- Worker: 29 tests and dry-run passed; deployment completed. Desktop checker:
+  9 tests passed. Python bridge: 18 tests passed, including a reproduced and fixed
+  interrupt/old-turn-completion race.
+- Firmware: 15 policy suites, 3 runtime suites, standalone build, and preflash
+  check passed (258 compiled assertions). App is 1,966,336 bytes, SHA256
+  `7d0f767e3f102dd91573edf84d4b844a680f3b5c6367762fb3bfdb20326480cd`.
+- Before flashing, saved the current full 8 MB image under
+  `recovery/2026-12-09-pre-character-voice/`; SHA256
+  `2b18912892f05a7f40a230906a8f065194012d45a6094c68c5ee84489ab1cbf0`.
+  It includes private NVS and must remain ignored. Normal flash verified board
+  MAC, preserved NVS, and verified written images.
+- Deployed desktop synthetic-audio test: three turns succeeded on one connection,
+  including acknowledged active speech cancellation and a successful answer
+  afterward. Reusing its ticket returned HTTP 401. Normal answer first-PCM latency
+  after input EOF was 3.329 and 3.390 seconds. Generated audio was 5.664 and 7.309
+  seconds. Private transcripts confirmed the configured character style.
+- Physical ESP32 greeting: HTTP 200, WebSocket 101, setup acknowledged, 259,200
+  PCM bytes / 129,600 played samples / 5.4 seconds at 24 kHz. Playback completed,
+  close handshake succeeded, and wake-ready returned. No clipped PCM samples.
+  PSRAM free during the request was 6,895,872 bytes; after cleanup 7,977,936 bytes.
+  Evidence: `logs/voice-bridge-hardware-greeting-02-summary.log`. The first attempt
+  was correctly rejected because Wi-Fi had not yet connected after reboot.
+
+The existing local acoustic interruption detector is preserved. The above
+desktop interruption test verifies the new transport/cancellation path, not
+physical acoustic quality. Ten simultaneous speaking robots have not been load
+tested. The PC and its quick tunnel must stay running. Operational instructions
+and native-voice rollback are in [VOICE_BRIDGE.md](VOICE_BRIDGE.md).
+
 ## 2026-11-09 — Step 1 baseline
 
 Development unit: COM26. Source tag: `supplied-source-baseline`; changes on `work/step-1-baseline`.
@@ -855,3 +997,27 @@ Uploaded **`esp32_companion.bin`**, version **0.2.0**, **1,935,552 bytes**, SHA2
 The robot's boot log identifies **`esp32_companion` / 0.2.0** and ELF SHA prefix `5b5afd8cb`, matching the uploaded ELF. **All eight normal-image device checks pass:** boot Wi-Fi/wake readiness without provider requests, fixture exclusion, diagnostic lease renewal/restoration, lost-USB recovery, explicit offline/resume, 64,000-sample local microphone capture at shift15 with zero clipping, calibrator handoff cleanup, and read-only observer connection. Tests saved no raw audio and uploaded no live microphone audio. The robot was left online, idle and wake armed with serial closed.
 
 Evidence: `logs/companion-upload-2026-11-19/`. Compact exact-image recovery: `recovery/2026-11-19-esp32-companion/companion-upload-2026-11-19/`, containing the renamed binaries, symbols, configuration, flash inputs, small source snapshot and refreshed SHA256 manifest. Previous recovery archives remain unchanged. Correct spoken answers and visible/audible quality on this exact image still require the user's live confirmation.
+
+## 2026-12-01 - Reconnected device identity and unchanged firmware reupload
+
+Confirmed the reconnected device on **COM26** is the existing development unit: MAC **44:bd:8d:ec:38:e0**, ESP32-S3 revision 0.2, 40 MHz crystal, 8 MB flash (manufacturer c8/device 4017), and 8 MB embedded PSRAM. Before uploading, a complete 8 MB readback showed that the installed application, partition table and wake assets exactly matched the last verified v0.3.0 archive documented in `PERFORMANCE.md`. The previous application SHA256 was `4b4910416677b6aa3aed9909c202992150db24220ad2778a70dc453853989a2d`.
+
+Rebuilt the unchanged standalone source at Git revision `8f22925`, including a cache-disabled full build. All active and disabled generated configuration settings match the archived configuration. Uploaded **esp32_companion 0.3.0**, **1,954,224 bytes**, final application SHA256 **`9266c5a0ad96e09bcc1b486768ee8d60eb6da5189c1def0cc8621234094cf8f7`**. The flash wrapper also rebuilt with its normal cache setting; the final flashed image passed the image checks separately. All five flashed image hashes verified. Normal flash excluded NVS and retained saved Wi-Fi/device credentials. Firmware source, wiring, calibration and behavior were unchanged.
+
+**PASS:** 97 Python host tests, twelve native C++ policy suites, two runtime suites, 206 compiled policy assertions, and secure-image/recovery checks. Postflash boot reports the new build date and ELF SHA prefix `9c0826e01`, initializes 8 MB PSRAM at 80 MHz, loads `wn9_hiesp`, starts 16 kHz microphone/24 kHz speaker interfaces, and connects with saved Wi-Fi. No panic, assertion, brownout or watchdog fault appeared in the bounded boot capture. The user confirmed animated eyes and audible startup tones during this verification.
+
+**All eight normal-image device checks passed**, including diagnostic lease recovery, Wi-Fi resume, read-only observer operation and a local 64,000-sample microphone capture at shift 15 with zero clipping. No raw audio was saved and no live microphone audio was uploaded by these checks. The device was left online, idle and wake armed, with the serial connection closed. A fresh spoken cloud question/answer exchange was not part of this reupload check.
+
+Full preupload recovery image: `recovery/2026-12-01-usb-recheck/before-reupload-full-flash.bin`, SHA256 `929e42e2eaa48c4295a2b91b991603d35533a6d68e45d85ffa0ec83d7aadbbed`. Exact uploaded binaries, symbols, configuration and hashes are under `recovery/2026-12-01-usb-recheck/reuploaded-standalone/`. Build, flash and test evidence is under `%LOCALAPPDATA%/ESP32_Companion/qa/recheck-2026-12-01/`; bounded before/after boot logs are `logs/recheck-2026-12-01-{before,after}-{summary,private}.log`. Existing recovery archives were preserved.
+
+## 2026-12-01 - Companion installed on authorized clone COM24
+
+The user connected a clone and requested the AI companion firmware for their functional test. Verified **COM24**, MAC **44:bd:8d:ed:4e:4c**, ESP32-S3 revision 0.2, 40 MHz crystal, 8 MB flash (c8/4017) and embedded 8 MB PSRAM. Before installation it ran Xiaozhi 2.2.2 and initialized the expected OLED/simplex audio hardware. Its partition table matches the current layout, including NVS at `0x9000`, size `0x4000`.
+
+Saved the complete original 8 MB image to `recovery/2026-12-01-clone-COM24/before-companion-full-flash.bin`, SHA256 `c0d2acddfbd9a88a2c8d4f5af0b1eab186d0fe73f9531c8b4e9a1fd5c3be5b10`. Uploaded the already-built and rechecked **esp32_companion 0.3.0**, 1,954,224 bytes, application SHA256 `9266c5a0ad96e09bcc1b486768ee8d60eb6da5189c1def0cc8621234094cf8f7`, using the generated flash inputs after another exact clone-MAC check. All five write hashes verified; NVS was excluded from flashing. Original COM26 guards were retained unchanged.
+
+Postflash boot identifies the expected version and ELF SHA prefix `9c0826e01`, initializes 8 MB PSRAM at 80 MHz, loads `wn9_hiesp`, and connects using the clone's existing saved Wi-Fi. No panic/assert/brownout/watchdog fault appeared in the bounded boot capture. The missing companion credential was provisioned through the existing private USB protocol; no credential value was printed or logged.
+
+**PASS:** all eight normal-image device checks, including reset/persistent configuration, diagnostic ownership and Wi-Fi recovery, and a local 64,000-sample microphone capture at shift 15 with zero clipping. A subsequent device-side cloud session check returned **HTTP 200, verified**, then discarded the temporary session credential. These automated checks saved no raw audio and uploaded no live microphone audio. The clone was left online, idle and wake armed with serial closed. Audible reply quality and physical wake/question behavior remain for the user's test.
+
+Evidence: `%LOCALAPPDATA%/ESP32_Companion/qa/clone-com24-2026-12-01/` and `logs/clone-com24-2026-12-01-{before,after}-{summary,private}.log`. The exact uploaded firmware archive is the same `recovery/2026-12-01-usb-recheck/reuploaded-standalone/` already retained for COM26; a clone-specific verification summary is saved alongside its original full-flash backup.

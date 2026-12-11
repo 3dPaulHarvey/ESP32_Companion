@@ -1,5 +1,6 @@
 #pragma once
 #include "sdkconfig.h"
+#include "session_policy.h"
 #include <cstdint>
 #include <string_view>
 
@@ -22,11 +23,13 @@ struct Result {
     const char* reason = "unavailable";
 };
 void Initialize();
-Result Verify(std::string_view temporary);
+Result Verify(std::string_view temporary, companion_session::Endpoint endpoint = companion_session::Endpoint::Gemini);
 #if CONFIG_COMPANION_GEMINI_VOICE_PROBE
-Result ReceiveGreeting(std::string_view temporary, CompanionGeminiVoice::Reply& reply);
+Result ReceiveGreeting(std::string_view temporary, CompanionGeminiVoice::Reply& reply,
+                       companion_session::Endpoint endpoint = companion_session::Endpoint::Gemini);
 #endif
 #if CONFIG_COMPANION_GEMINI_QUESTION_PROBE
-Result ReceiveQuestion(std::string_view temporary, CompanionGeminiVoice::Reply& reply, companion_question::Pcm& input);
+Result ReceiveQuestion(std::string_view temporary, CompanionGeminiVoice::Reply& reply, companion_question::Pcm& input,
+                       companion_session::Endpoint endpoint = companion_session::Endpoint::Gemini);
 #endif
 }

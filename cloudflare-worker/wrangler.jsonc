@@ -9,7 +9,10 @@
     "required": ["DEVICE_AUTH_TOKEN", "GEMINI_API_KEY"]
   },
   "observability": {
-    "enabled": true
+    "enabled": true,
+    "logs": {
+      "invocation_logs": false
+    }
   },
   "durable_objects": {
     "bindings": [
