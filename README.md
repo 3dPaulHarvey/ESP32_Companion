@@ -52,6 +52,12 @@ Double-click these CMD launchers in the project folder. The programs and their s
 
 Five older test shortcuts are saved in `tools/desktop-shortcuts/`. They retain this computer's original absolute paths. The CMD launchers above locate the programs relative to the project folder.
 
+### Optional Venice cloud test
+
+[Try Venice Voice.cmd](Try%20Venice%20Voice.cmd) runs a **free key and access check only**. It uses the project's Python environment as an HTTP client, not an inference host. Enter an inference-only key from the [Venice dashboard](https://venice.ai/settings/api) at the hidden prompt or set `VENICE_API_KEY` for the process. No key is saved. A spending cap does not fund the account.
+
+With credits, running [venice_trial.py](tools/venice_trial.py) with `--live` in the same environment explicitly opts into [metered](https://docs.venice.ai/pricing) cloud transcription and chat. Venice Parakeet transcribes the verified synthetic “What is two plus two?” fixture and Venice Uncensored 1.2 streams a short text reply. Timings exclude voice synthesis and playback. Neither mode runs a local model, opens a microphone, uses private character files, or changes the robot, Gemini, Cloudflare or Modal.
+
 ## Offline checks
 
 ```powershell
