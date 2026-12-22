@@ -10,19 +10,19 @@ For local development, the optional value can be supplied through the existing i
 
 This hook changes character instructions only. It keeps the current model, output limit, token policy, and authentication. The optional voice bridge below selects cloned speech separately.
 
-## Optional desktop voice bridge
+## Cloned voice bridge
 
-Set both `VOICE_BRIDGE_URL` and `VOICE_BRIDGE_TOKEN` in the Worker configuration to route newly issued sessions through the desktop XTTS service. The URL must be an HTTPS origin, such as a Cloudflare Tunnel hostname, with no path other than `/`, query, credentials, or custom port. The token is a separate random 32-byte secret encoded as 64 lowercase hexadecimal characters; it must differ from `DEVICE_AUTH_TOKEN`. Keep the same bridge token in the desktop service's private environment. Neither value is accepted from a robot request.
+The robot normally uses [Modal A10 on demand](MODAL_RUNBOOK.md). The Worker uses the `public` transport, the deployed Modal HTTPS origin in `VOICE_BRIDGE_URL`, and the private proxy credentials `VOICE_BRIDGE_MODAL_KEY` and `VOICE_BRIDGE_MODAL_SECRET`. The URL permits only a root path, with no query, credentials or custom port.
 
-When both values are absent, `/device/session` retains the direct Gemini route. A partial or malformed bridge configuration fails closed with `503 service_unavailable` before requesting a Gemini token. A configured bridge outage also fails closed; there is no automatic switch to Google's voice.
+The Worker and the selected bridge share `VOICE_BRIDGE_TOKEN`, a separate random 32-byte secret encoded as 64 lowercase hexadecimal characters. It must differ from `DEVICE_AUTH_TOKEN`. The robot cannot set these values. The [manual Windows rollback](VOICE_BRIDGE.md) uses the `vpc` transport and a [private service binding](WORKERS_VPC_VOICE.md). Windows no longer starts the local bridge at sign-in.
 
-For an authenticated session request, the Worker obtains the existing one-use constrained Gemini token and sends the five-field session object to `POST <VOICE_BRIDGE_URL>/sessions` with `Authorization: Bearer <VOICE_BRIDGE_TOKEN>`. The bridge returns only `{"ticket":"<64 lowercase hex>"}`. The Worker replaces the response's `token` with that ticket and `websocket_url` with `wss://esp32-companion-control.stiener.workers.dev/device/voice`. It keeps the existing model and expiration fields, so the device can validate the same session policy. The Google API key remains in Cloudflare.
+With the public transport and both URL and bridge token absent, `/device/session` uses direct Gemini. A partial or malformed bridge configuration fails closed with `503 service_unavailable` before requesting a Gemini token. A configured bridge outage also fails closed without automatically switching voices.
+
+For an authenticated session request, the Worker obtains the existing one-use constrained Gemini token and sends the five-field session object to `POST /sessions` on the selected bridge with `Authorization: Bearer <VOICE_BRIDGE_TOKEN>`. The bridge returns only `{"ticket":"<64 lowercase hex>"}`. The Worker replaces the response's `token` with that ticket and `websocket_url` with `wss://esp32-companion-control.stiener.workers.dev/device/voice`. It keeps the existing model and expiration fields, so the device can validate the same session policy. The Google API key remains in Cloudflare.
 
 The device connects to `/device/voice?access_token=<ticket>` using a WebSocket upgrade. The Worker forwards the upgrade to the configured bridge's `/voice` route with the shared bridge token. It forwards no client cookies or device credentials. The bridge must authenticate the shared secret, consume the ticket atomically, reject expired or reused tickets, and enforce its concurrency limit before opening Gemini. Ticket expiration cannot exceed `new_session_expires_at`. The Worker passes audio frames through without decoding them; its ten-second timeout covers only the handshake. The existing ten-admissions-per-minute quota applies when creating sessions, without a second charge for the WebSocket connection.
 
-Origin errors, redirects, and unexpected response fields are not returned to the device. Worker invocation logs are disabled because a WebSocket request URL contains a short-lived ticket. Do not add URL, token, audio, or transcript logging to either service. The prototype's quick-tunnel origin can change whenever its process restarts; update the Worker URL to that new origin before using the robot again.
-
-Deploying this Worker alone leaves the direct route active. Activate the personality Secret and paired bridge configuration only after the desktop service and tunnel are ready. Remove both bridge settings to restore direct Gemini sessions; removing just one deliberately leaves the service unavailable. The desktop service must stay running for the cloned voice.
+Origin errors, redirects, and unexpected response fields are not returned to the device. Worker invocation logs are disabled because a WebSocket request URL contains a short-lived ticket. Do not add URL, token, audio, or transcript logging to either service.
 
 Validate the Worker locally with:
 

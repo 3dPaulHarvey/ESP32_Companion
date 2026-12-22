@@ -1,5 +1,31 @@
 # Standalone wake operation
 
+## On-demand cloud and phone Wi-Fi setup, 2026-12-11
+
+The new field path makes one cloud-readiness attempt after saved Wi-Fi connects
+at boot, then prepares again only on voice demand. **VOICE WARMING** precedes
+question capture and session credentials; **ASK NOW** timing remains unchanged.
+Idle does not generate cloud keepalives, and the Modal GPU can scale to zero.
+Normal field operation needs no Windows startup task. **Close Server** in
+the **ESP32 Voice Server** Desktop folder blocks robot access. **Enable On
+Demand** restores it without starting a warm window.
+
+Hold **BOOT for three seconds while the robot is already running** to configure
+Wi-Fi from a phone. Join the LCD's WPA2 **Robot-XXXX** hotspot using its displayed
+password, then open **http://192.168.4.1** and enter a 2.4 GHz network manually.
+The temporary setup window lasts five minutes and retains saved networks.
+[Field instructions, architecture and limits](ESP32_FIELD_MODE.md).
+Physical installation/test results are recorded separately in [TEST_LOG.md](TEST_LOG.md).
+
+## Diagnostic display and failure tones, 2026-12-10
+
+The OLED face is replaced by four text rows: current state, Wi-Fi/turn,
+operation or failure, and elapsed time/retry countdown. Three quiet error
+patterns distinguish connection failures, missing replies and voice-service
+failures. Normal speech, silence, interruption and session expiry have no new
+tones. ASK NOW timing and speaker volume are unchanged. See
+[screen examples and beep meanings](DEVICE_DIAGNOSTICS.md).
+
 ## Speech barge-in, 2026-12-09
 
 The current normal image supports speech interruption during a live answer,
@@ -8,7 +34,7 @@ and sends the interruption into the same Gemini session. See
 [implementation, physical trials and limits](BARGE_IN.md). The subsequent user-selected
 settings allow ten seconds to start initial and follow-up speech, remove the
 turn-count cap, and extend the local session lifetime to four minutes. Text size,
-30-second idle and response timeouts, and failure cleanup remain unchanged.
+the 30-second idle window and capture timings remain unchanged. Response recovery now uses 12 seconds for first audio, 8 seconds without PCM progress and a 25-second generation cap; normal failure cooldown is five seconds.
 
 ## Streaming upgrade, 2026-11-19
 
@@ -20,9 +46,9 @@ Version 0.3.0 replaces the normal autonomous question path with live microphone 
 
 Normal operation:
 
-1. At READY, say **Hi, E-S-P** and wait for **ASK NOW**. The microphone warms up for 200 ms while authenticated connection setup starts in parallel.
+1. At READY, say **Hi, E-S-P** and wait for **ASK NOW**. In field mode, **VOICE WARMING** may first prepare a sleeping cloud voice service with question capture off. Once ready, the microphone warms up for 200 ms while authenticated conversation setup starts in parallel.
 2. Ask naturally. Local VAD accepts sustained speech, retains 320 ms of leading audio, and streams the question. Recording ends after approximately 600 ms without detected speech. There are ten seconds to start speaking, followed by a separate maximum of ten seconds of retained utterance audio including pre-roll. Waiting does not consume the utterance budget.
-3. The screen changes to **CONNECTING** without an end cue or 800 ms cue wait. Incoming reply audio starts playing after a 120 ms buffer, before the complete answer has arrived when possible.
+3. The screen changes to **THINKING** without an end cue or 800 ms cue wait. The bridge can report **QUEUED** or **VOICE** while waiting for first audio. Incoming reply audio starts playing after a 120 ms buffer, before the complete answer has arrived when possible.
 4. After the answer, ASK NOW opens for up to ten seconds for an optional follow-up. Quiet input is discarded locally, with zero question audio uploaded.
 5. READY after quiet retains the connection for the remainder of a 30-second idle window measured from the preceding answer; the ten-second follow-up wait is included. A new wake during that window reuses the connection and conversation context. The connection closes after idle or four minutes total, with no turn-count cap. A later wake creates a fresh session.
 
@@ -54,7 +80,7 @@ The calibrator and explicit old diagnostic controls retain their fixed four-seco
 
 This build permits **two answers per conversation**. Silence after the first answer closes it early. It has no barge-in: wait until the robot finishes speaking and shows ASK NOW. Noise can be classified as speech; keep background audio paused for the quiet checks. Capture gain remains shift 15, wake gain 12, and the previously verified VAD gate is unchanged.
 
-If Wi-Fi is unavailable, normal local wake/capture/cue behavior remains, followed by WIFI...; it gives no cloud answer. **LOCAL** indicates an explicit diagnostic Wi-Fi stop. **WAIT** indicates the failure cooldown or server Retry-After window; let it become READY and use a fresh wake. Failed autonomous captures/conversations impose a 30-second cooldown. The firmware does not retry a question automatically. **SETUP** indicates a missing saved device credential.
+If Wi-Fi is unavailable, normal local wake/capture/cue behavior remains, followed by WIFI...; it gives no cloud answer. **LOCAL** indicates an explicit diagnostic Wi-Fi stop. **WAIT** indicates the failure cooldown or server Retry-After window; let it become READY and use a fresh wake. Failed autonomous captures/conversations impose a five-second cooldown; a server Retry-After window still takes precedence. The firmware does not retry a question automatically. **SETUP** indicates a missing saved device credential.
 
 ## Self-paced test
 

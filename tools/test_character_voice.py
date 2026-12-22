@@ -142,7 +142,7 @@ class ReferenceChecks(unittest.TestCase):
         result, output, errors, download, render = self.run_command("--inspect", "--download-model", "--play")
         self.assertEqual(result, 0, errors)
         self.assertEqual(json.loads(output), {
-            "profile": "offline-fixture", "references_verified": 1, "original_dsp_available": False,
+            "profile": "offline-fixture", "references_verified": 1, "original_effects_source_available": True,
         })
         download.assert_not_called()
         render.assert_not_called()

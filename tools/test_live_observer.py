@@ -14,6 +14,19 @@ from robot_live_observer import LiveLines, LiveReport, ReadOnlyLiveDevice, obser
 
 
 class LiveObserverChecks(unittest.TestCase):
+    def test_response_stages_and_bounded_failure_reasons_remain_private_metadata(self):
+        for stage in ("THINKING", "QUEUED", "VOICE"):
+            event = parse_live_line(f"LiveConversation: UI state={stage} turn=1")
+            self.assertEqual(event["fields"]["state"], stage)
+        for reason in ("synthesis_queue_timeout", "synthesis_timeout", "empty_output_transcription",
+                       "response_stalled", "synthesis_busy", "synthesis_failed"):
+            event = parse_live_line(f"LiveConversation: RESULT ok=0 reason={reason}")
+            self.assertEqual(event["fields"]["reason"], reason)
+        with self.assertRaises(CheckFailure):
+            parse_live_line("LiveConversation: RESULT ok=0 reason=private_transcript_words")
+        policy = parse_live_line("LiveConversation: RESPONSE_POLICY first_audio_ms=12000 stall_ms=8000 generation_ms=25000 setup_ms=10000 completion_grace_ms=3000")
+        self.assertEqual(policy["fields"]["first_audio_ms"], 12000)
+
     def test_report_retries_temporary_replace_lock(self):
         replace = os.replace
         attempts = []

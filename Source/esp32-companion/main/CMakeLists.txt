@@ -1,4 +1,4 @@
-# Fixed XIAO ESP32-S3 companion: OLED face, simplex I2S and local AFE wake.
+# Fixed XIAO ESP32-S3 companion: diagnostic OLED, simplex I2S and local AFE wake.
 if(NOT IDF_TARGET STREQUAL "esp32s3")
     message(FATAL_ERROR "ESP32 Companion supports only the verified ESP32-S3 hardware")
 endif()
@@ -13,13 +13,17 @@ set(SOURCES
     "assets.cc"
     "hardware_diagnostics.cc"
     "main.cc"
+    "../tests/companion_display_policy_test.cpp"
+    "../tests/companion_diagnostic_notice_policy_test.cpp"
+    "../tests/companion_diagnostic_feedback_policy_test.cpp"
 )
 
 if(CONFIG_COMPANION_SESSION_PROBE)
     list(APPEND SOURCES "companion/session_probe.cc" "../tests/companion_session_policy_test.cpp")
 endif()
 if(CONFIG_COMPANION_GEMINI_SETUP_PROBE)
-    list(APPEND SOURCES "companion/gemini_setup.cc" "../tests/companion_gemini_policy_test.cpp")
+    list(APPEND SOURCES "companion/gemini_setup.cc" "../tests/companion_gemini_policy_test.cpp"
+        "../tests/companion_response_recovery_policy_test.cpp")
 endif()
 if(CONFIG_COMPANION_GEMINI_VOICE_PROBE)
     list(APPEND SOURCES "companion/gemini_voice.cc" "../tests/companion_voice_policy_test.cpp")
@@ -43,7 +47,12 @@ if(CONFIG_COMPANION_FOLLOWUP)
         "../tests/companion_audio_stream_policy_test.cpp")
 endif()
 if(CONFIG_COMPANION_STANDALONE)
-    list(APPEND SOURCES "../tests/companion_standalone_policy_test.cpp")
+    list(APPEND SOURCES "../tests/companion_standalone_policy_test.cpp"
+        "../tests/companion_connection_cue_policy_test.cpp"
+        "../tests/companion_field_startup_policy_test.cpp"
+        "../tests/companion_cloud_prepare_policy_test.cpp"
+        "../tests/companion_field_wifi_policy_test.cpp"
+        "companion/field_wifi_setup.cc")
 endif()
 if(COMPANION_QUESTION_FIXTURE)
     list(APPEND SOURCES "companion/question_fixture.cc")
@@ -64,8 +73,40 @@ idf_component_register(SRCS ${SOURCES}
     PRIV_REQUIRES
         esp_psram esp_netif esp_wifi esp_event esp_timer esp_lcd
         esp_driver_gpio esp_driver_i2c esp_driver_i2s esp_driver_usb_serial_jtag
-        esp_app_format spi_flash nvs_flash vfs json esp_http_client mbedtls tcp_transport
+        esp_app_format spi_flash nvs_flash vfs json esp_http_client esp_http_server mbedtls tcp_transport
 )
+
+if(CONFIG_COMPANION_STANDALONE AND NOT CMAKE_BUILD_EARLY_EXPANSION)
+    # The personalized voice stays in ignored private storage. Only the current
+    # local build embeds it; a checkout without the clip builds with cue disabled.
+    set(CONNECTION_CUE_WAV "${PROJECT_DIR}/../../private/characters/azmo/connection-cue.wav"
+        CACHE FILEPATH "Private mono PCM16/24kHz initial connection cue (max 1.5s)")
+    set(CONNECTION_CUE_HEADER "${CMAKE_BINARY_DIR}/private_voice/connection_cue_data.h")
+    set(CONNECTION_CUE_GENERATOR "${PROJECT_DIR}/scripts/build_connection_cue.py")
+    set(CONNECTION_CUE_DEPENDS "${CONNECTION_CUE_GENERATOR}")
+    if(EXISTS "${CONNECTION_CUE_WAV}")
+        list(APPEND CONNECTION_CUE_DEPENDS "${CONNECTION_CUE_WAV}")
+    else()
+        message(STATUS "Private connection cue missing; cloned connection announcement disabled")
+    endif()
+    # Reconfigure when the optional private file appears or disappears.
+    file(GLOB CONNECTION_CUE_PRESENT CONFIGURE_DEPENDS "${CONNECTION_CUE_WAV}")
+    execute_process(COMMAND "${PYTHON}" "${CONNECTION_CUE_GENERATOR}"
+        --input "${CONNECTION_CUE_WAV}" --output "${CONNECTION_CUE_HEADER}"
+        RESULT_VARIABLE CONNECTION_CUE_RESULT)
+    if(NOT CONNECTION_CUE_RESULT EQUAL 0)
+        message(FATAL_ERROR "Invalid private connection cue; see validation error above")
+    endif()
+    add_custom_command(OUTPUT "${CONNECTION_CUE_HEADER}"
+        COMMAND "${PYTHON}" "${CONNECTION_CUE_GENERATOR}"
+            --input "${CONNECTION_CUE_WAV}" --output "${CONNECTION_CUE_HEADER}"
+        DEPENDS ${CONNECTION_CUE_DEPENDS}
+        COMMENT "Packing the private cached connection phrase"
+        VERBATIM)
+    add_custom_target(companion_connection_cue DEPENDS "${CONNECTION_CUE_HEADER}")
+    add_dependencies(${COMPONENT_LIB} companion_connection_cue)
+    target_include_directories(${COMPONENT_LIB} PRIVATE "${CMAKE_BINARY_DIR}/private_voice")
+endif()
 
 if(COMPANION_QUESTION_FIXTURE)
     get_filename_component(QUESTION_FIXTURE_FILE "${CMAKE_CURRENT_SOURCE_DIR}/../../../logs/robot-question-public-fixture.pcm" ABSOLUTE)

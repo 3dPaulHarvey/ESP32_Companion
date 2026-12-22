@@ -1,0 +1,4 @@
+# Optional original Azmo stage effects; install in the isolated voice venv.
+# Binary wheels verified for this workstation's CPython 3.12 / Windows x64.
+pedalboard==0.9.24
+pyworld==0.3.5

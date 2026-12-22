@@ -22,7 +22,7 @@ $profile = '.\private\characters\<character>\voice\voice_profile.json'
 .\tools\character_voice.ps1 -Action download -Profile $profile
 .\tools\character_voice.ps1 -Action render -Profile $profile `
     -TextFile '.\private\characters\<character>\preview_text.txt' `
-    -Output '.\private\characters\<character>\preview-raw.wav' -Play
+    -Output '.\private\characters\<character>\preview-raw.wav' -Effects raw -Play
 ```
 
 Inspect uses only Python's standard library. It validates each reference's SHA-256,
@@ -46,10 +46,45 @@ is disabled. The result and a JSON report are saved together. The report records
 versions, hardware, reference hashes, output hash, generation timings and audio
 format; the fixed seed is not a cross-hardware determinism guarantee.
 
-This is **raw cloned speech**. The source pack's custom DSP and pitch-guard
-implementations were not included, so this tool does not claim to reproduce those
-effects. Their settings are preserved separately in the private voice profile.
-No guessed processing chain is silently presented as the original voice.
+The original `pitch_guard.py` and `demon_dsp.py` were found in the completed
+[Azmo-Testbench upload](https://github.com/timothybarry/Azmo-Testbench/tree/7f2881686b8c5d5baafe045ab174a32f215f4fb6).
+Only their audio-processing kernels and small data interfaces are included;
+see [source provenance and license](../tools/azmo_effects_vendor/README.md).
+
+The explicit private profile field `runtime_effects` selects `raw`, `guard`,
+`guard_dsp` or `demon_tone`; absent means `raw`. The preview's `-Effects` option overrides it.
+Historical `dsp.enabled` alone does not enable processing. The current robot
+profile selects `demon_tone` with native streaming for lower first-audio latency;
+`guard` remains available in full-passage mode. See the
+[paired benchmarks and runtime controls](VOICE_LATENCY.md). Full demon DSP remains an optional comparison, since
+it changes texture and substantially increases average level on the tested
+sample. Install the optional dependencies before selecting either effect mode:
+
+```powershell
+uv pip install --python "$env:LOCALAPPDATA\ESP32_Companion\voice-preview\.venv\Scripts\python.exe" `
+    -r .\tools\voice-effects-requirements.txt
+```
+
+The pitch guard removes detected trailing whines and bounds pitch-register
+correction. Demon DSP adds EQ, grit, sub layers, compression and slight reverb.
+Experimental upstream register-aware and pitch-following switches remain off.
+In either guarded mode, whole XTTS chunks are processed before PCM packetization, with one gain anchor
+per reply rather than shared across robots. A safety limiter preserves 0.95 peak.
+Missing dependencies or invalid output fail explicitly. These effects run on the
+PC, so switching reply effects needs no firmware flash. The separate cached
+ESP32 connection phrase is preprocessed and embedded in firmware.
+Native streaming uses a
+fixed sample-wise soft limiter above 0.90, bounded below 0.95, without per-block
+normalization changes. `demon_tone` keeps persistent EQ/grit/air/saturation,
+compression, reverb and limiter state, with fixed -8 dB level compensation in
+the current profile. It omits the buffering pitch layers and pitch guard.
+
+On the same saved 8.056-second preview, the guard left clean audio sample-identical
+and added 111 ms total processing. Guard plus DSP added 588 ms, preserved duration,
+and produced no clipped samples, but raised RMS by 8.79 dB. An RMS-matched private
+comparison is retained for listening. These are measured sample results, not
+an acoustic quality guarantee or a ten-robot load test. Pitch estimation can
+misclassify weak fundamentals; keep `raw` available for comparison or rollback.
 
 ## Relationship to personality and the robot
 

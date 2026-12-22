@@ -43,7 +43,7 @@ def main():
     transports = [c for c in commands if "/tcp_transport/" in c["file"].replace("\\", "/")]
     assert len(transports) == 5 and all("-DLOG_LOCAL_LEVEL=0" in c["command"] for c in transports)
     assert not any(x in image for x in [b"Error write Upgrade header", b"Write upgrade request", load_token().encode()])
-    assert b"FEATURE version=1 boot_wifi=1 auto_wake=%d max_turns=2 pc_heartbeat=0 control_lease_ms=10000 failure_cooldown_ms=30000" in image
+    assert b"FEATURE version=1 boot_wifi=1 auto_wake=%d max_turns=2 pc_heartbeat=0 control_lease_ms=10000 failure_cooldown_ms=5000" in image
     assert (b"FIXTURE_FEATURE enabled=1" in image) == args.fixture
     assert (b"FIXTURE_BEGIN" in image) == args.fixture
     assert any(c["file"].replace("\\", "/").endswith("/question_fixture.cc") for c in commands) == args.fixture
@@ -82,16 +82,26 @@ def main():
     assert (b"WRITE_FAULT injected=" in image) == args.fixture
     assert (b"LIVE_FIXTURE_BEGIN" in image) == args.fixture
     assert b"LIVE_FEATURE version=1 connection_during_capture=1 warm_wake=1 automatic_replay=0" in image
+    assert b"RESPONSE_POLICY first_audio_ms=%u stall_ms=%u generation_ms=%u setup_ms=%u completion_grace_ms=%u" in image
     assert b"max_turns=0 quiet_ms=10000 silence_ms=600 max_capture_ms=10000 idle_ms=30000 session_ms=240000" in image
     assert b"WIFI_RADIO power_save=0 performance=%d" in image
+    assert b"FEATURE screen=4_rows face=0 refresh_ms=200 error_tones=3 quiet_normal=1" in image
+    assert b"FEATURE prepare_on_boot=%d prepare_on_wake=1 idle_polling=0 ask_now_unchanged=1 wifi_phone_setup=1" in image
+    assert b"ERROR_TONE category=%u duration_ms=%u" in image
     report = {"firmware_bytes": len(image), "firmware_sha256": hashlib.sha256(image).hexdigest(),
         "backup_bytes": len(raw), "backup_sha256": backup_sha, "backup_contains_verified_followup": True,
         "secure_configuration": True, "private_transport_logs_compiled_out": 5, "device_credential_absent_from_image": True,
         "nvs_preserved": True, "fixture_disabled": not args.fixture, "capture_shift": 15, "wake_shift": 12,
         "capture_samples": 64000, "boot_wifi": True, "auto_wake": not args.fixture, "pc_heartbeat_required": False,
-        "max_conversation_turns": 2, "failure_cooldown_ms": 30000, "assertions": tests,
+        "max_conversation_turns": 2, "failure_cooldown_ms": 5000, "assertions": tests,
         "live_max_conversation_turns": None, "live_end_silence_ms": 600, "live_capture_max_ms": 10000,
         "live_quiet_wait_ms": 10000, "live_idle_ms": 30000, "live_session_ms": 240000,
+        "first_audio_timeout_ms": 12000, "audio_stall_timeout_ms": 8000,
+        "generation_timeout_ms": 25000, "setup_timeout_ms": 10000,
+        "diagnostic_screen_rows": 4, "diagnostic_refresh_ms": 200, "face_enabled": False,
+        "error_tone_categories": 3, "normal_diagnostic_beeps": False,
+        "field_cloud_prepare": True, "field_idle_polling": False,
+        "phone_wifi_setup": True, "cloud_prepare_does_not_capture_audio": True,
         "barge_in_compiled": True, "barge_speech_run_ms": 200, "barge_pre_roll_ms": 320,
         "barge_reference": "dma", "barge_fixture_excluded": not args.fixture,
         "radio_power_saving_disabled": True, "live_fixture_excluded": not args.fixture,

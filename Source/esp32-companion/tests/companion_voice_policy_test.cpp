@@ -9,6 +9,19 @@ constexpr bool VoiceAccepts(std::string_view text) {
     JsonDocument json; AudioState state; std::array<std::uint8_t, 16> pcm{}; const char* reason = "none";
     return json.Parse(text) && Consume(json, pcm.data(), pcm.size(), state, reason);
 }
+constexpr bool BridgeStatusAccepted(std::string_view text, BridgeStatus expected) {
+    JsonDocument json; AudioState state; std::array<std::uint8_t, 16> pcm{}; const char* reason = "none";
+    if (!json.Parse(text) || !Consume(json, pcm.data(), pcm.size(), state, reason, true, true, kBridgeAudioLimit) ||
+        state.bridge_status != expected || state.bytes || state.turn_complete) return false;
+    // A later metadata frame clears the event, rather than replaying stale UI.
+    return json.Parse("{\"usageMetadata\":{}}") &&
+        Consume(json, pcm.data(), pcm.size(), state, reason, true, true, kBridgeAudioLimit) && state.bridge_status == BridgeStatus::None;
+}
+constexpr bool BridgeRejected(std::string_view text, std::string_view expected) {
+    JsonDocument json; AudioState state; std::array<std::uint8_t, 16> pcm{}; const char* reason = "none";
+    return json.Parse(text) && !Consume(json, pcm.data(), pcm.size(), state, reason, true, true, kBridgeAudioLimit) &&
+        std::string_view(reason) == expected && !state.bytes;
+}
 constexpr bool OrderedAudioAndCompletion() {
     JsonDocument json; AudioState state; std::array<std::uint8_t, 8> pcm{}; const char* reason = "none";
     if (!json.Parse(kAudio) || !Consume(json, pcm.data(), pcm.size(), state, reason) || state.turn_complete) return false;
@@ -189,9 +202,25 @@ static_assert(!DecodeAccepted("AQD//w==AAAA"));
 static_assert(OrderedAudioAndCompletion());
 static_assert(AudioCapacityBound());
 static_assert(VoiceAccepts(kAudio));
+static_assert(BridgeStatusAccepted("{\"voiceBridge\":{\"status\":\"queued\"}}", BridgeStatus::Queued));
+static_assert(BridgeStatusAccepted("{\"voiceBridge\":{\"status\":\"synthesizing\"}}", BridgeStatus::Synthesizing));
+static_assert(!VoiceAccepts("{\"voiceBridge\":{\"status\":\"queued\"}}"));
+static_assert(BridgeRejected("{\"voiceBridge\":{\"status\":true}}", "invalid_bridge_message"));
+static_assert(BridgeRejected("{\"voiceBridge\":{\"status\":\"queued\",\"extra\":1}}", "invalid_bridge_message"));
+static_assert(BridgeRejected("{\"voiceBridge\":{\"status\":\"queued\"},\"serverContent\":{}}", "invalid_bridge_message"));
+static_assert(BridgeRejected("{\"voiceBridge\":{\"status\":\"thinking\"}}", "invalid_bridge_message"));
+static_assert(BridgeRejected("{\"voiceBridge\":{\"error\":\"private provider message\"}}", "invalid_bridge_message"));
+static_assert(BridgeRejected("{\"voiceBridge\":{\"error\":\"synthesis_queue_timeout\"}}", "synthesis_queue_timeout"));
+static_assert(BridgeRejected("{\"voiceBridge\":{\"error\":\"synthesis_timeout\"}}", "synthesis_timeout"));
+static_assert(BridgeRejected("{\"voiceBridge\":{\"error\":\"empty_output_transcription\"}}", "empty_output_transcription"));
+static_assert(BridgeRejected("{\"voiceBridge\":{\"error\":\"response_timeout\"}}", "response_timeout"));
+static_assert(BridgeRejected("{\"voiceBridge\":{\"error\":\"response_stalled\"}}", "response_stalled"));
+static_assert(BridgeRejected("{\"voiceBridge\":{\"error\":\"synthesis_busy\"}}", "synthesis_busy"));
+static_assert(BridgeRejected("{\"voiceBridge\":{\"error\":\"synthesis_failed\"}}", "synthesis_failed"));
 static_assert(!VoiceAccepts("{\"toolCall\":{}}"));
 static_assert(!VoiceAccepts("{\"error\":{\"message\":\"private\"}}"));
 static_assert(!VoiceAccepts("{\"serverContent\":{\"turnComplete\":true}}"));
+static_assert(!VoiceAccepts("{\"serverContent\":{\"generationComplete\":true}}"));
 static_assert(!VoiceAccepts("{\"serverContent\":{\"interrupted\":true}}"));
 static_assert(!VoiceAccepts("{\"serverContent\":{\"turnComplete\":\"true\"}}"));
 static_assert(!VoiceAccepts("{\"serverContent\":{\"modelTurn\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"audio/pcm;rate=16000\",\"data\":\"AQD//w==\"}}]}}}"));

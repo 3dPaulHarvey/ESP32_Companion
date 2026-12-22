@@ -7,6 +7,7 @@ namespace companion_voice {
 inline constexpr std::size_t kMessageLimit = 65536;
 inline constexpr std::size_t kAudioLimit = 24000 * 2 * 10;
 inline constexpr std::size_t kBridgeAudioLimit = 24000 * 2 * 20;
+inline constexpr char kBridgeStatusRequest[] = "{\"voiceBridge\":{\"status\":true}}";
 inline constexpr char kGreeting[] = "{\"clientContent\":{\"turns\":[{\"role\":\"user\",\"parts\":[{\"text\":\"In one short sentence, say hello and tell me you are ready to chat.\"}]}],\"turnComplete\":true}}";
 
 constexpr int Base64Digit(char c) {
@@ -47,11 +48,13 @@ constexpr bool DecodePcm(std::string_view encoded, std::uint8_t* target, std::si
     return written == decoded;
 }
 
+enum class BridgeStatus { None, Queued, Synthesizing };
 struct AudioState {
     std::size_t bytes = 0;
     unsigned chunks = 0, peak = 0, clipped = 0;
     std::uint64_t squares = 0;
     bool generation_complete = false, turn_complete = false, go_away = false, interrupted = false;
+    BridgeStatus bridge_status = BridgeStatus::None;
 };
 
 constexpr bool Consume(const JsonDocument& json, std::uint8_t* pcm, std::size_t capacity,
@@ -61,6 +64,29 @@ constexpr bool Consume(const JsonDocument& json, std::uint8_t* pcm, std::size_t 
     constexpr auto missing = JsonDocument::kMissing;
     if (!pcm) { reason = "allocation_failed"; return false; }
     if (audio_limit != kAudioLimit && audio_limit != kBridgeAudioLimit) { reason = "invalid_audio_limit"; return false; }
+    state.bridge_status = BridgeStatus::None;
+    const auto bridge = json.Find(0, "voiceBridge");
+    if (bridge != missing) {
+        // Bridge extensions are endpoint-scoped and contain exactly one known
+        // string field. Never retain arbitrary upstream error text.
+        if (audio_limit != kBridgeAudioLimit || json[0].next != 5 || bridge != 2 ||
+            json[bridge].type != Type::Object || json[4].type != Type::String || json[4].escaped) {
+            reason = "invalid_bridge_message"; return false;
+        }
+        if (json[3].value == "status") {
+            if (json[4].value == "queued") state.bridge_status = BridgeStatus::Queued;
+            else if (json[4].value == "synthesizing") state.bridge_status = BridgeStatus::Synthesizing;
+            else { reason = "invalid_bridge_message"; return false; }
+            return true;
+        }
+        if (json[3].value == "error") {
+            for (const auto safe : {"synthesis_queue_timeout", "synthesis_timeout", "empty_output_transcription",
+                    "response_timeout", "response_stalled", "synthesis_busy", "synthesis_failed"}) {
+                if (json[4].value == safe) { reason = safe; return false; }
+            }
+        }
+        reason = "invalid_bridge_message"; return false;
+    }
     for (std::uint16_t key = 1; key < json[0].next; key = json[key + 1].next) {
         if (json[key].value != "serverContent" && json[key].value != "usageMetadata" &&
             json[key].value != "sessionResumptionUpdate" && json[key].value != "voiceActivity" &&
@@ -148,7 +174,10 @@ constexpr bool Consume(const JsonDocument& json, std::uint8_t* pcm, std::size_t 
         }
     }
     const auto generated = json.Find(content, "generationComplete");
-    if (generated != missing && json[generated].type == Type::True) state.generation_complete = true;
+    if (generated != missing && json[generated].type == Type::True) {
+        if (!state.bytes && !state.interrupted) { reason = "empty_audio_turn"; return false; }
+        state.generation_complete = true;
+    }
     const auto complete = json.Find(content, "turnComplete");
     if (complete != missing && json[complete].type == Type::True) {
         if (!state.bytes && !state.interrupted) { reason = "empty_audio_turn"; return false; }

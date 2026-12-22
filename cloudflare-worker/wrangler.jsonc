@@ -5,6 +5,12 @@
   "compatibility_date": "2026-11-17",
   "send_metrics": false,
   "preview_urls": false,
+  "vpc_services": [
+    {
+      "binding": "VOICE_BRIDGE_VPC",
+      "service_id": "01a263b8-e47e-72e3-b816-bb4416d48816"
+    }
+  ],
   "secrets": {
     "required": ["DEVICE_AUTH_TOKEN", "GEMINI_API_KEY"]
   },

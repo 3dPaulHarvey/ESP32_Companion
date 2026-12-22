@@ -22,7 +22,7 @@ microphone task is the only consumer and switches between these paths:
 Gemini replies arrive as 24 kHz PCM and play through the bounded speaker
 queue. Playback uses finite I2S writes and trailing silence before READY
 so the last samples leave the DMA buffer before wake is rearmed. Output volume
-defaults to 100/100, with a saved NVS value taking precedence. Speech uses the same
+defaults to 85/100, with a saved NVS value taking precedence. Speech uses the same
 volume scaling as normal output; the initial test's half-amplitude reduction
 has been removed. Startup logs the effective volume. The echo-cancellation
 reference is still taken from actual DMA output after volume scaling.

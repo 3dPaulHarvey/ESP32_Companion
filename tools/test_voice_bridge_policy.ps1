@@ -4,6 +4,12 @@ function Assert-Policy([bool]$Condition, [string]$Name) {
     if (-not $Condition) { throw "FAIL $Name" }
     Write-Output "PASS $Name"
 }
+Assert-Policy ((Get-VoiceBridgeStartupDecision $false $false 150) -eq 'waiting') 'Cold startup survives the previous 90-second cutoff'
+Assert-Policy ((Get-VoiceBridgeStartupDecision $false $true 150) -eq 'ready') 'Slow cold startup can become ready without restarting'
+Assert-Policy ((Get-VoiceBridgeStartupDecision $true $false 1) -eq 'exited') 'Early startup crash fails immediately'
+Assert-Policy ((Get-VoiceBridgeStartupDecision $true $true 1) -eq 'exited') 'Exited managed process cannot be accepted from stale health'
+Assert-Policy ((Get-VoiceBridgeStartupDecision $false $false 299.9) -eq 'waiting') 'Unready startup retains its full five-minute budget'
+Assert-Policy ((Get-VoiceBridgeStartupDecision $false $false 300) -eq 'timeout') 'Unready startup is bounded at five minutes'
 $plan = Get-VoiceBridgeRepairPlan $true $true $false
 Assert-Policy ($plan.reuse_service -and -not $plan.stop_service -and -not $plan.start_service -and $plan.start_tunnel) 'Missing tunnel preserves resident GPU'
 $plan = Get-VoiceBridgeRepairPlan $false $false $true

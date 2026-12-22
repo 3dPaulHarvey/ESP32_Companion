@@ -59,6 +59,18 @@ async def receive(socket):
     data = json.loads(msg.data)
     if "error" in data or "toolCall" in data:
         raise ValueError("Voice service returned an error or unexpected tool call")
+    if "voiceBridge" in data:
+        status = data["voiceBridge"]
+        if not isinstance(status, dict) or len(data) != 1 or len(status) != 1:
+            raise ValueError("Invalid voice bridge progress message")
+        if "error" in status:
+            allowed = {"synthesis_queue_timeout", "synthesis_timeout", "empty_output_transcription",
+                       "response_timeout", "response_stalled", "synthesis_busy", "synthesis_failed"}
+            if status["error"] not in allowed:
+                raise ValueError("Invalid voice bridge error")
+            raise ValueError("Voice bridge reported " + status["error"])
+        if status.get("status") not in {"queued", "synthesizing"}:
+            raise ValueError("Invalid voice bridge progress state")
     return data
 
 
@@ -69,8 +81,11 @@ async def read_turn(socket, interrupt=False):
     first_audio = None
     cancel_sent = False
     interrupted = False
+    stages = []
     while True:
         data = await receive(socket)
+        if "voiceBridge" in data:
+            stages.append(data["voiceBridge"]["status"])
         content = data.get("serverContent", {})
         if content.get("outputTranscription", {}).get("text"):
             transcript.append(content["outputTranscription"]["text"])
@@ -100,11 +115,11 @@ async def read_turn(socket, interrupt=False):
             return bytes(pcm), {"first_pcm_seconds": round(first_audio, 3),
                 "elapsed_seconds": round(time.monotonic() - started, 3),
                 "audio_seconds": round(len(pcm) / 48000, 3),
-                "interrupt_sent": cancel_sent, "interrupted_boundary": interrupted,
+                "interrupt_sent": cancel_sent, "interrupted_boundary": interrupted, "voice_stages": stages,
                 "transcript": "".join(transcript)}
 
 
-async def run(output, barge):
+async def run(output, barge, status=False):
     sample = fixture()
     timeout = aiohttp.ClientTimeout(total=30)
     async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -119,6 +134,8 @@ async def run(output, barge):
             await socket.send_json({"setup": {"model": MODEL}})
             if "setupComplete" not in await receive(socket):
                 raise ValueError("Missing setup acknowledgment")
+            if status:
+                await socket.send_json({"voiceBridge": {"status": True}})
             reports = []
             for index in range(3 if barge else 1):
                 if index == 1:
@@ -151,13 +168,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True)
     parser.add_argument("--barge", action="store_true")
+    parser.add_argument("--status", action="store_true", help="Subscribe to bounded voice queue/synthesis diagnostics")
     args = parser.parse_args()
     output = Path(args.output).resolve()
     if not output.is_relative_to((ROOT / "private").resolve()):
         parser.error("Output must be inside the ignored private/ directory")
     output.mkdir(parents=True, exist_ok=False)
     try:
-        asyncio.run(run(output, args.barge))
+        asyncio.run(run(output, args.barge, args.status))
     except ValueError as exc:
         parser.exit(1, f"Voice check failed: {exc}\n")
     except Exception:

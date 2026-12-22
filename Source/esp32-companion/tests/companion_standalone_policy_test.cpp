@@ -13,8 +13,9 @@ constexpr bool ExplicitOffline() { Policy p; p.NetworkCommand(false); p.Pause(0)
 constexpr bool OfflineOverridesLink() { Policy p; p.NetworkCommand(false); return p.Decide(0, true, true, true) == Decision::Offline; }
 constexpr bool Cooldown() {
     Policy p; p.Finished(0, false);
-    return p.cooldown_ms(1) == 30000 && p.Decide(29999999, true, true, true) == Decision::Cooldown &&
-        p.Decide(30000000, true, true, true) == Decision::Cloud;
+    return p.cooldown_ms(1) == 5000 && p.Decide(4999999, true, true, true) == Decision::Cooldown &&
+        p.Decide(5000000, true, true, true) == Decision::Cloud &&
+        p.Decide(5000000, true, true, false) == Decision::RetryWindow;
 }
 constexpr bool SuccessClearsCooldown() { Policy p; p.Finished(0, false); p.Finished(1, true); return !p.cooldown_ms(1); }
 static_assert(Policy{}.wifi_wanted());

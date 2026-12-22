@@ -12,9 +12,15 @@
 #include "audio/calibration_lease.h"
 #include "companion/wake_question_policy.h"
 #include "companion/standalone_policy.h"
+#include "companion/response_recovery_policy.h"
+#include "companion/diagnostic_notice_policy.h"
 #include "companion/numeric_log.h"
 #if CONFIG_COMPANION_STANDALONE
 #include "companion/question_stream.h"
+#include "companion/connection_cue_policy.h"
+#include "companion/field_startup_policy.h"
+#include "companion/field_wifi_setup.h"
+#include "connection_cue_data.h"
 #include "companion/speech_endpoint_policy.h"
 #include "companion/live_session_policy.h"
 #if COMPANION_QUESTION_FIXTURE
@@ -28,11 +34,10 @@
 #endif
 
 #include <atomic>
-#include <cmath>
+#include <algorithm>
 #include <cstdio>
 #include <fcntl.h>
 #include <unistd.h>
-#include <vector>
 
 #include <esp_flash.h>
 #include <esp_event.h>
@@ -54,14 +59,31 @@ constexpr bool kAutomaticWake = false;
 #else
 constexpr bool kAutomaticWake = true;
 #endif
+void PrintResponsePolicy() {
+    ESP_LOGI("LiveConversation", "RESPONSE_POLICY first_audio_ms=%u stall_ms=%u generation_ms=%u setup_ms=%u completion_grace_ms=%u",
+        static_cast<unsigned>(companion_response::kFirstAudioTimeoutUs / 1000),
+        static_cast<unsigned>(companion_response::kAudioStallTimeoutUs / 1000),
+        static_cast<unsigned>(companion_response::kGenerationTimeoutUs / 1000),
+        static_cast<unsigned>(companion_response::kSetupTimeoutUs / 1000),
+        static_cast<unsigned>(companion_response::kCompletionGraceUs / 1000));
+}
 #endif
 #if CONFIG_COMPANION_SESSION_PROBE
 constexpr char kCloudMode[] = "manual-session-probe";
 #else
 constexpr char kCloudMode[] = "disabled";
 #endif
-constexpr double kPi = 3.14159265358979323846;
 ESP_EVENT_DEFINE_BASE(DIAGNOSTIC_WIFI_EVENT);
+const char* diagnostic_status = "BOOT";
+std::int64_t diagnostic_state_started_us = 0;
+
+void SetStatus(Display& display, const char* status) {
+    if (std::strcmp(diagnostic_status, status)) {
+        diagnostic_status = status;
+        diagnostic_state_started_us = esp_timer_get_time();
+    }
+    display.SetStatus(status);
+}
 
 void PrintMemory() {
     ESP_LOGI(kTag, "HEAP internal_free=%u internal_min=%u internal_largest=%u psram_total=%u psram_free=%u",
@@ -87,36 +109,19 @@ void PrintFlashLayout() {
     }
 }
 
-// Run before AudioService::Start(), so this is the sole speaker writer.
-// Keep the saved volume intact; low PCM amplitude limits test loudness.
-void PlayStartupTone(AudioCodec& codec) {
-    ESP_LOGI(kTag, "SPEAKER tone: 600Hz then 900Hz, 24kHz PCM, low amplitude");
-    constexpr int sample_count = 6000;  // 250 ms at this board's 24 kHz rate.
-    std::vector<int16_t> pcm(sample_count);
-    for (int frequency : {600, 900}) {
-        for (int i = 0; i < sample_count; ++i) {
-            const double fade = std::fmin(1.0, std::fmin(i / 240.0, (sample_count - 1 - i) / 240.0));
-            pcm[i] = static_cast<int16_t>(2000.0 * fade * std::sin(2.0 * kPi * frequency * i / 24000.0));
-        }
-        codec.OutputData(pcm);
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
-    ESP_LOGI(kTag, "SPEAKER tone complete; confirm audible quality at the device");
-}
-
 void SetFace(Display& display, FaceState face, const char* label, const char* status = nullptr) {
-    // Make the active capture window unambiguous on the small OLED.
-    // SetStatus takes its own display lock.
-    display.SetStatus(status ? status : (face == FaceState::Listening ? "LISTENING"
+    // Keep state transitions compatible with serial tools; the OLED now uses
+    // the full screen for diagnostics instead of an animated face.
+    SetStatus(display, status ? status : (face == FaceState::Listening ? "LISTENING"
         : (face == FaceState::Speaking ? "CUE" : "READY")));
-    // The existing face timer runs on LVGL's task; serialize the state update.
-    DisplayLockGuard guard(&display);
-    display.SetFaceState(face);
     ESP_LOGI(kTag, "FACE %s", label);
 }
 
 void PrintHelp() {
-    ESP_LOGI(kTag, "COMMANDS h=help n=synthetic-cycle x=cancel-capture d=face-cycle t=local-cue w=WiFi-start o=WiFi-off r=disconnect/retry s=status");
+    ESP_LOGI(kTag, "COMMANDS h=help n=synthetic-cycle x=cancel-capture d=display-cycle t=local-cue w=WiFi-start o=WiFi-off r=disconnect/retry s=status");
+#if CONFIG_COMPANION_STANDALONE
+    ESP_LOGI(kTag, "FIELD_COMMANDS J=prepare-cloud-no-audio W=phone-WiFi-setup BOOT-hold-3s=phone-setup");
+#endif
 }
 
 void PrintCapturePolicy() {
@@ -169,14 +174,8 @@ const char* WifiEventName(WifiEvent event) {
         ? ESP_OK : ESP_ERR_INVALID_STATE);
     PrintFlashLayout();
 
-    SetFace(display, FaceState::Idle, "idle/blink");
-    vTaskDelay(pdMS_TO_TICKS(2000));
-    SetFace(display, FaceState::Listening, "listening");
-    vTaskDelay(pdMS_TO_TICKS(2000));
-    SetFace(display, FaceState::Speaking, "speaking");
-    PlayStartupTone(codec);
-    vTaskDelay(pdMS_TO_TICKS(1200));
-    SetFace(display, FaceState::Idle, "idle/blink");
+    SetStatus(display, "BOOT");
+    display.SetDiagnostics("Audio ready", "Loading wake", "Please wait");
 
     std::atomic<uint32_t> wake_count{0};
     AudioServiceCallbacks callbacks;
@@ -188,12 +187,16 @@ const char* WifiEventName(WifiEvent event) {
     const bool applied = Assets::GetInstance().Apply();
     if (!applied || !audio.IsAfeWakeWord()) {
         ESP_LOGE(kTag, "FAIL local wake model missing/invalid; flash generated English assets");
+        SetStatus(display, "ERROR");
+        display.SetDiagnostics("Wake model", "Missing assets", "Reflash assets");
         while (true) { vTaskDelay(pdMS_TO_TICKS(1000)); }
     }
     audio.Start();
     audio.EnableWakeWordDetection(true);
     if (!audio.IsWakeWordRunning()) {
         ESP_LOGE(kTag, "FAIL wake detector did not initialize");
+        SetStatus(display, "ERROR");
+        display.SetDiagnostics("Wake detector", "Start failed", "Restart device");
         while (true) { vTaskDelay(pdMS_TO_TICKS(1000)); }
     }
 
@@ -229,6 +232,13 @@ const char* WifiEventName(WifiEvent event) {
     bool capture_request_pending = false;
     bool capture_start_failed = false;
     bool wake_armed = true;
+    companion_feedback::Notice failure_notice;
+    const char* last_failure_label = nullptr;
+    std::int64_t failure_visible_until = 0;
+    std::int64_t diagnostics_due = 0;
+#if CONFIG_COMPANION_GEMINI_VOICE_PROBE
+    std::uint32_t diagnostic_result_sequence = 0;
+#endif
     MicrophoneCalibrationLease calibration_lease;
 #if CONFIG_COMPANION_CLOUD_WAKE
     companion_wake::Arm cloud_wake;
@@ -240,9 +250,15 @@ const char* WifiEventName(WifiEvent event) {
 #endif
 #if CONFIG_COMPANION_STANDALONE
     companion_standalone::Policy standalone;
+    companion_field::StartupPolicy field_startup;
+    companion::FieldWifiSetup field_wifi;
+    bool field_wifi_was_active = false;
+    bool field_cue_played = false;
+    std::int64_t field_prepare_deadline_us = 0;
     bool conversation_capture_autonomous = false, conversation_active_autonomous = false;
     uint32_t recording_reported = 0;
     bool live_ui_active = false, live_recording_reported = false, live_capture_reported = false, live_pause_pending = false;
+    companion_connection_cue::Policy connection_cue;
     uint32_t live_capture_sequence = 0x10000000;
     uint32_t live_cleanup_id = 0;
     std::shared_ptr<companion_question::QuestionStream> live_capture;
@@ -254,9 +270,13 @@ const char* WifiEventName(WifiEvent event) {
     unsigned live_fixture_input = 0;
 #endif
     const char* idle_status = nullptr;
-    ESP_LOGI("Standalone", "FEATURE version=1 boot_wifi=1 auto_wake=%d max_turns=2 pc_heartbeat=0 control_lease_ms=10000 failure_cooldown_ms=30000", kAutomaticWake);
-    ESP_LOGI("LiveConversation", "FEATURE version=1 enabled=%d auto_wake=%d boot_requests=0 stream_input=1 stream_output=1 max_turns=0 quiet_ms=10000 silence_ms=600 max_capture_ms=10000 idle_ms=30000 session_ms=240000 pcm_shift=15 wake_shift=12 input_rate=16000 output_rate=24000",
+    ESP_LOGI("Standalone", "FEATURE version=1 boot_wifi=1 auto_wake=%d max_turns=2 pc_heartbeat=0 control_lease_ms=10000 failure_cooldown_ms=5000", kAutomaticWake);
+    PrintResponsePolicy();
+    ESP_LOGI("LiveConversation", "CONNECTION_CUE_FEATURE enabled=%d samples=%u first_capture_only=1",
+        !companion_connection_cue::kPcm.empty(), static_cast<unsigned>(companion_connection_cue::kPcm.size()));
+    ESP_LOGI("LiveConversation", "FEATURE version=1 enabled=%d auto_wake=%d boot_session_requests=0 stream_input=1 stream_output=1 max_turns=0 quiet_ms=10000 silence_ms=600 max_capture_ms=10000 idle_ms=30000 session_ms=240000 pcm_shift=15 wake_shift=12 input_rate=16000 output_rate=24000",
         kAutomaticWake, kAutomaticWake);
+    ESP_LOGI("FieldMode", "FEATURE prepare_on_boot=%d prepare_on_wake=1 idle_polling=0 ask_now_unchanged=1 wifi_phone_setup=1", kAutomaticWake);
 #endif
     bool manual_voice_active = false;
 #if CONFIG_COMPANION_GEMINI_QUESTION_PROBE
@@ -265,11 +285,22 @@ const char* WifiEventName(WifiEvent event) {
 #endif
 #if CONFIG_COMPANION_GEMINI_VOICE_PROBE
     bool manual_voice_speaking = false;
+    auto manual_reported_stage = CompanionSessionProbe::VoiceStage::Idle;
 #endif
     uint32_t capture_request_id = 0;
     uint32_t completed_reported = 0;
     const char* abort_reason = "none";
     ESP_LOGI("LocalCompanion", "STATE IDLE mode=bounded-pcm-capture capture=%s cloud=%s", companion_capture::kLabel, kCloudMode);
+    ESP_LOGI("Diagnostics", "FEATURE screen=4_rows face=0 refresh_ms=200 error_tones=3 quiet_normal=1");
+
+    auto note_failure = [&](const char* reason, std::int64_t now) {
+        const auto tone = companion_feedback::ClassifyFailure(reason);
+        if (tone == companion_feedback::ErrorTone::None) return;
+        last_failure_label = companion_feedback::FailureLabel(reason);
+        failure_visible_until = now + 15000000;
+        failure_notice.Queue(tone, now);
+        ESP_LOGI("Diagnostics", "FAILURE category=%u reason=%s", static_cast<unsigned>(tone), reason);
+    };
 
     auto start_wifi = [&]() {
 #if CONFIG_COMPANION_FOLLOWUP
@@ -287,6 +318,9 @@ const char* WifiEventName(WifiEvent event) {
             config.station_scan_min_interval_seconds = 5;
             config.station_scan_max_interval_seconds = 30;
             ESP_ERROR_CHECK(wifi.Initialize(config) ? ESP_OK : ESP_FAIL);
+#if CONFIG_COMPANION_STANDALONE
+            if (!field_wifi.Initialize()) ESP_LOGE("FieldMode", "WIFI_SETUP unavailable reason=initialization_failed");
+#endif
             wifi.SetEventCallback([](WifiEvent event) {
                 ESP_LOGI(kTag, "WIFI event=%s cloud=%s", WifiEventName(event), kCloudMode);
             });
@@ -308,6 +342,9 @@ const char* WifiEventName(WifiEvent event) {
     };
 
     auto arm_wake = [&]() {
+#if CONFIG_COMPANION_STANDALONE
+        if (field_wifi.Active() || field_startup.wants_capture()) return;
+#endif
         if (!capture_request_pending && !manual_voice_active && !calibration_lease.held() && !wake_armed) {
             audio.EnableWakeWordDetection(true);
             wake_armed = true;
@@ -322,6 +359,8 @@ const char* WifiEventName(WifiEvent event) {
             static_cast<unsigned long>(cycle.started()), cycle_source);
         switch (cycle.state()) {
             case LocalCompanionState::WakeDetected:
+                failure_notice.Clear();
+                last_failure_label = nullptr;
                 audio.EnableWakeWordDetection(false);
                 wake_armed = false;
                 face_step = 0;
@@ -342,6 +381,7 @@ const char* WifiEventName(WifiEvent event) {
                         static_cast<unsigned>(companion_capture::kBytes));
                 } else {
                     ESP_LOGE("LocalCompanion", "CAPTURE_START_FAILED request=%lu", static_cast<unsigned long>(capture_request_id));
+                    note_failure("capture_unavailable", esp_timer_get_time());
                 }
                 break;
             case LocalCompanionState::Speaking:
@@ -431,6 +471,9 @@ const char* WifiEventName(WifiEvent event) {
         }
     };
     auto begin_cycle = [&](int64_t now, const char* source) {
+#if CONFIG_COMPANION_STANDALONE
+        if (field_wifi.Active() || field_startup.active()) return;
+#endif
         const auto previous = cycle.state();
         if (manual_voice_active || (source[0] == 'v' && calibration_lease.held()) || capture_request_pending ||
 #if CONFIG_COMPANION_STANDALONE
@@ -468,7 +511,7 @@ const char* WifiEventName(WifiEvent event) {
 #if CONFIG_COMPANION_STANDALONE
     auto begin_live_capture = [&](bool fresh_session) {
         if (calibration_lease.held() || capture_request_pending || cycle.state() != LocalCompanionState::Idle ||
-            live_cleanup_id || !wifi.IsConnected() || !audio.IsIdle() || (fresh_session && CompanionSessionProbe::IsBusy())) return false;
+            field_wifi.Active() || live_cleanup_id || !wifi.IsConnected() || !audio.IsIdle() || (fresh_session && CompanionSessionProbe::IsBusy())) return false;
         audio.EnableWakeWordDetection(false); wake_armed = false;
         const auto id = ++live_capture_sequence;
         bool begun = false;
@@ -502,6 +545,12 @@ const char* WifiEventName(WifiEvent event) {
             return false;
         }
         live_capture = std::move(input);
+        connection_cue.Begin(id, fresh_session && !field_cue_played);
+        if (fresh_session && !field_cue_played) audio.PrepareConnectionCue(id);
+        else audio.CancelConnectionCue();
+        if (fresh_session) field_cue_played = false;
+        failure_notice.Clear();
+        last_failure_label = nullptr;
         live_capture_reported = live_recording_reported = false;
         live_ui_active = manual_voice_active = true;
         manual_question_active = manual_voice_speaking = false;
@@ -509,6 +558,42 @@ const char* WifiEventName(WifiEvent event) {
         live_reported_turn = 0;
         SetFace(display, FaceState::Listening, "live/microphone-warmup", "LISTENING");
         return true;
+    };
+
+    auto begin_field_prepare = [&](bool wake_requested, const char* source = "boot") {
+        if (field_wifi.Active() || calibration_lease.held() || manual_voice_active || capture_request_pending ||
+            cycle.state() != LocalCompanionState::Idle || !wifi.IsConnected()) return false;
+        if (wake_requested && CompanionSessionProbe::CloudReady(esp_timer_get_time()))
+            return begin_live_capture(true);
+        if (!field_startup.active()) {
+            if (!CompanionSessionProbe::RequestCloudPrepare()) return false;
+            field_startup.Begin(wake_requested);
+            field_cue_played = false;
+            field_prepare_deadline_us = esp_timer_get_time() + 125000000;
+            ESP_LOGI("FieldMode", "PREPARE_BEGIN source=%s microphone=0 idle_keepalive=0", wake_requested ? "wake" : source);
+        } else if (wake_requested) field_startup.QueueWake();
+        if (wake_requested) {
+            audio.EnableWakeWordDetection(false); wake_armed = false;
+            // One existing fixed character phrase, never captured or uploaded.
+            if (!field_cue_played && !companion_connection_cue::kPcm.empty()) {
+                audio.PrepareConnectionCue(companion_connection_cue::kManualRequest);
+                if (audio.TryPlayConnectionCue(companion_connection_cue::kManualRequest,
+                        companion_connection_cue::kPcm.data(), companion_connection_cue::kPcm.size(), false))
+                    field_cue_played = true;
+            }
+        }
+        failure_notice.Clear(); last_failure_label = nullptr;
+        SetStatus(display, "VOICE WARMING");
+        return true;
+    };
+
+    auto cancel_field_prepare = [&]() {
+        CompanionSessionProbe::CancelCloudPrepare();
+        field_startup.Cancel();
+        field_cue_played = false;
+        audio.CancelConnectionCue();
+        handled_wakes = wake_count.load(std::memory_order_relaxed);
+        if (!live_cleanup_id && cycle.state() == LocalCompanionState::Idle && audio.IsIdle()) arm_wake();
     };
 #endif
 
@@ -535,6 +620,70 @@ const char* WifiEventName(WifiEvent event) {
             ESP_LOGI("Standalone", "CONTROL_RELEASE reason=lease_expired paused=0");
         }
         if (!standalone.paused() && standalone.wifi_wanted() && !wifi_active && !wifi_stop_pending) start_wifi();
+        const bool field_local_busy = manual_voice_active || capture_request_pending || calibration_lease.held() ||
+            cycle.state() != LocalCompanionState::Idle || face_step || live_cleanup_id ||
+            CompanionSessionProbe::IsBusy() || !audio.IsIdle();
+        field_wifi.Poll(now, field_local_busy, !standalone.paused() && standalone.wifi_wanted() && !wifi_stop_pending);
+        if (field_wifi.WantsSetup() && field_startup.active()) cancel_field_prepare();
+        if (field_wifi.WantsSetup() && live_ui_active) CompanionSessionProbe::CancelQuestion();
+        if (field_wifi.Active()) {
+            if (!field_wifi_was_active) {
+                cancel_field_prepare();
+                failure_notice.Clear(); last_failure_label = nullptr;
+                audio.EnableWakeWordDetection(false); wake_armed = false;
+                ESP_LOGI("FieldMode", "WIFI_SETUP active=1 microphone=0");
+            }
+            SetStatus(display, "WIFI SETUP");
+        } else if (field_wifi_was_active) {
+            handled_wakes = wake_count.load(std::memory_order_relaxed);
+            arm_wake();
+            ESP_LOGI("FieldMode", "WIFI_SETUP active=0 station_retry=1");
+        }
+        field_wifi_was_active = field_wifi.Active();
+        if (field_startup.active() && (!wifi.IsConnected() || standalone.paused() ||
+                !standalone.wifi_wanted() || wifi_stop_pending)) cancel_field_prepare();
+        if (field_startup.BootDue(kAutomaticWake, wifi.IsConnected(), CompanionSessionProbe::IsConfigured(),
+                !standalone.paused() && standalone.wifi_wanted() && !field_wifi.Active() && !wifi_stop_pending,
+                !field_local_busy)) begin_field_prepare(false);
+        if (field_startup.active()) {
+            const auto prepared = CompanionSessionProbe::GetCloudPrepareResult();
+            if (now >= field_prepare_deadline_us) {
+                cancel_field_prepare();
+                note_failure("cloud_prepare_timeout", now);
+                standalone.Finished(now, false); arm_wake();
+            } else if (prepared.state == CompanionSessionProbe::CloudPrepareState::Ready && !CompanionSessionProbe::IsBusy()) {
+                if (!field_startup.wants_capture()) {
+                    field_startup.Finish();
+                    SetStatus(display, "READY"); arm_wake();
+                    ESP_LOGI("FieldMode", "PREPARE_READY capture_requested=0 idle_polling=0");
+                } else if (audio.IsIdle() && !live_cleanup_id) {
+                    const bool begun = begin_live_capture(true);
+                    field_startup.Finish();
+                    if (begun) ESP_LOGI("FieldMode", "PREPARE_READY capture_requested=1 ask_now_unchanged=1");
+                    else {
+                        field_cue_played = false; audio.CancelConnectionCue();
+                        note_failure("capture_start_failed", now);
+                        standalone.Finished(now, false); arm_wake();
+                        ESP_LOGW("FieldMode", "PREPARE_FAILED reason=capture_start_failed");
+                    }
+                }
+            } else if (prepared.state == CompanionSessionProbe::CloudPrepareState::Idle && !CompanionSessionProbe::IsBusy()) {
+                cancel_field_prepare();
+                note_failure("cloud_prepare_timeout", now);
+                standalone.Finished(now, false); arm_wake();
+            } else if (prepared.state == CompanionSessionProbe::CloudPrepareState::Failed) {
+                field_startup.Finish();
+                field_cue_played = false; audio.CancelConnectionCue();
+                note_failure(prepared.reason, now);
+                standalone.Finished(now, false);
+                arm_wake();
+                ESP_LOGI("FieldMode", "PREPARE_FAILED http=%d reason=%s retry_ms=%u", prepared.http, prepared.reason, prepared.retry_ms);
+            }
+        }
+        // Cancellation may have waited for the cached phrase or TLS cleanup.
+        // Once local audio is idle, restore the wake detector without any HTTP.
+        if (!field_startup.active() && !live_cleanup_id && cycle.state() == LocalCompanionState::Idle &&
+                !face_step && audio.IsIdle()) arm_wake();
 #endif
 #if CONFIG_COMPANION_SESSION_PROBE
         CompanionSessionProbe::Poll(now);
@@ -593,6 +742,12 @@ const char* WifiEventName(WifiEvent event) {
                 } else if (stage == CompanionSessionProbe::VoiceStage::Connecting) {
                     SetFace(display, FaceState::Idle, "connecting/conversation", "CONNECTING");
                     ESP_LOGI("CompanionConversation", "UI state=CONNECTING turn=%u wake_armed=0", turn);
+                } else if (stage == CompanionSessionProbe::VoiceStage::Thinking || stage == CompanionSessionProbe::VoiceStage::Queued ||
+                           stage == CompanionSessionProbe::VoiceStage::Synthesizing) {
+                    const char* status = stage == CompanionSessionProbe::VoiceStage::Queued ? "QUEUED" :
+                        stage == CompanionSessionProbe::VoiceStage::Synthesizing ? "VOICE" : "THINKING";
+                    SetFace(display, FaceState::Idle, "reply/conversation", status);
+                    ESP_LOGI("CompanionConversation", "UI state=%s turn=%u wake_armed=0", status, turn);
                 }
             }
             if (stage == CompanionSessionProbe::VoiceStage::Finished) {
@@ -638,6 +793,23 @@ const char* WifiEventName(WifiEvent event) {
 #endif
         if (live_ui_active) {
             auto stage = CompanionSessionProbe::GetVoiceStage();
+            const bool cue_waiting = stage == CompanionSessionProbe::VoiceStage::LiveListening ||
+                stage == CompanionSessionProbe::VoiceStage::Connecting || stage == CompanionSessionProbe::VoiceStage::Thinking ||
+                stage == CompanionSessionProbe::VoiceStage::Queued || stage == CompanionSessionProbe::VoiceStage::Synthesizing;
+            if (CompanionSessionProbe::QuestionCancelled() || !cue_waiting || !wifi.IsConnected()) {
+                connection_cue.Cancel();
+                audio.CancelConnectionCue();
+            } else if (live_capture) {
+                const bool finished = live_capture->finished.load(std::memory_order_acquire);
+                const bool accepted = finished && live_capture->result.success && live_capture->speech_started.load(std::memory_order_acquire);
+                if (connection_cue.Pending(live_capture->request(), finished, accepted, cue_waiting) &&
+                    !companion_connection_cue::kPcm.empty() && audio.TryPlayConnectionCue(live_capture->request(),
+                        companion_connection_cue::kPcm.data(), companion_connection_cue::kPcm.size())) {
+                    connection_cue.Played();
+                    ESP_LOGI("LiveConversation", "CONNECTION_CUE started=1 request=%lu samples=%u capture_finished=1",
+                        static_cast<unsigned long>(live_capture->request()), static_cast<unsigned>(companion_connection_cue::kPcm.size()));
+                }
+            }
             if (live_capture && live_capture->recording_started_us.load(std::memory_order_acquire) &&
                 !live_capture->finished.load(std::memory_order_acquire) && !live_recording_reported) {
                 live_recording_reported = true;
@@ -652,7 +824,8 @@ const char* WifiEventName(WifiEvent event) {
                     static_cast<unsigned long>(live_capture->request()), cap.captured_samples, cap.published_samples, cap.frames, cap.speech_frames,
                     cap.longest, live_capture->speech_started.load(), cap.endpoint, cap.rms, cap.peak, cap.clipped, cap.elapsed_ms, cap.reason);
                 if (stage != CompanionSessionProbe::VoiceStage::Speaking && stage != CompanionSessionProbe::VoiceStage::WarmIdle &&
-                    stage != CompanionSessionProbe::VoiceStage::Finished) {
+                    stage != CompanionSessionProbe::VoiceStage::Finished && stage != CompanionSessionProbe::VoiceStage::Thinking &&
+                    stage != CompanionSessionProbe::VoiceStage::Queued && stage != CompanionSessionProbe::VoiceStage::Synthesizing) {
                     SetFace(display, FaceState::Idle, "live/connecting", "CONNECTING");
                     ESP_LOGI("LiveConversation", "UI state=CONNECTING turn=%u request=%lu warm=0 mono_us=%s",
                         CompanionSessionProbe::ConversationTurn(), static_cast<unsigned long>(live_capture->request()), companion_log::Decimal(esp_timer_get_time()).data());
@@ -685,6 +858,13 @@ const char* WifiEventName(WifiEvent event) {
                     SetFace(display, FaceState::Idle, "live/connecting", "CONNECTING");
                     ESP_LOGI("LiveConversation", "UI state=CONNECTING turn=%u request=0 warm=0 mono_us=%s",
                         live_turn, companion_log::Decimal(esp_timer_get_time()).data());
+                } else if (stage == CompanionSessionProbe::VoiceStage::Thinking || stage == CompanionSessionProbe::VoiceStage::Queued ||
+                           stage == CompanionSessionProbe::VoiceStage::Synthesizing) {
+                    const char* status = stage == CompanionSessionProbe::VoiceStage::Queued ? "QUEUED" :
+                        stage == CompanionSessionProbe::VoiceStage::Synthesizing ? "VOICE" : "THINKING";
+                    SetFace(display, FaceState::Idle, "live/reply", status);
+                    ESP_LOGI("LiveConversation", "UI state=%s turn=%u request=0 warm=0 mono_us=%s",
+                        status, live_turn, companion_log::Decimal(esp_timer_get_time()).data());
                 } else if (stage == CompanionSessionProbe::VoiceStage::WarmIdle) {
                     if (live_capture) { audio.ReleaseQuestionStream(live_capture->request()); live_capture.reset(); }
                     audio.EnableWakeWordDetection(true); wake_armed = true;
@@ -716,6 +896,17 @@ const char* WifiEventName(WifiEvent event) {
 #endif
         if (manual_voice_active) {
             const auto stage = CompanionSessionProbe::GetVoiceStage();
+            if (stage == CompanionSessionProbe::VoiceStage::Finished) audio.CancelConnectionCue();
+            if (stage != manual_reported_stage) {
+                manual_reported_stage = stage;
+                if (stage == CompanionSessionProbe::VoiceStage::Thinking || stage == CompanionSessionProbe::VoiceStage::Queued ||
+                    stage == CompanionSessionProbe::VoiceStage::Synthesizing) {
+                    const char* status = stage == CompanionSessionProbe::VoiceStage::Queued ? "QUEUED" :
+                        stage == CompanionSessionProbe::VoiceStage::Synthesizing ? "VOICE" : "THINKING";
+                    SetFace(display, FaceState::Idle, "reply/manual", status);
+                    ESP_LOGI("CompanionVoice", "UI state=%s wake_armed=0", status);
+                }
+            }
             if (stage == CompanionSessionProbe::VoiceStage::Speaking && !manual_voice_speaking) {
                 manual_voice_speaking = true;
                 SetFace(display, FaceState::Speaking, "speaking/Gemini-greeting", "SPEAKING");
@@ -726,6 +917,7 @@ const char* WifiEventName(WifiEvent event) {
             }
             if (stage == CompanionSessionProbe::VoiceStage::Finished && !audio.IsDiagnosticPcmBusy()) {
                 manual_voice_active = false; manual_voice_speaking = false;
+                manual_reported_stage = CompanionSessionProbe::VoiceStage::Idle;
                 CompanionSessionProbe::AcknowledgeVoice();
                 SetFace(display, FaceState::Idle, "idle/blink");
                 arm_wake();
@@ -740,7 +932,7 @@ const char* WifiEventName(WifiEvent event) {
 #if CONFIG_COMPANION_STANDALONE
         if (cycle.state() == LocalCompanionState::Listening && question_capture && capture_request_pending &&
             recording_reported != capture_request_id && audio.IsLocalCaptureRecording(capture_request_id)) {
-            recording_reported = capture_request_id; display.SetStatus("ASK NOW");
+            recording_reported = capture_request_id; SetStatus(display, "ASK NOW");
             ESP_LOGI("Standalone", "UI state=ASK_NOW request=%lu", static_cast<unsigned long>(capture_request_id));
         }
 #endif
@@ -793,11 +985,14 @@ const char* WifiEventName(WifiEvent event) {
         }
         const uint32_t observed_wakes = wake_count.load(std::memory_order_relaxed);
         if (observed_wakes != handled_wakes) {
+            failure_notice.Clear();
             handled_wakes = observed_wakes;
             ESP_LOGI(kTag, "WAKE_DETECTED count=%lu WiFi=%s cloud=%s",
                 static_cast<unsigned long>(handled_wakes), wifi_active ? "on" : "off", kCloudMode);
 #if CONFIG_COMPANION_STANDALONE
-            if (live_ui_active) {
+            if (field_wifi.Active()) {
+                ESP_LOGI("FieldMode", "WAKE_IGNORED reason=wifi_setup");
+            } else if (live_ui_active) {
                 if (CompanionSessionProbe::GetVoiceStage() == CompanionSessionProbe::VoiceStage::WarmIdle && begin_live_capture(false)) {
                     ESP_LOGI("LiveConversation", "TRIGGER request=%lu wake_count=%lu reused=1 mono_us=%s",
                         static_cast<unsigned long>(live_capture->request()), static_cast<unsigned long>(handled_wakes), companion_log::Decimal(esp_timer_get_time()).data());
@@ -826,12 +1021,15 @@ const char* WifiEventName(WifiEvent event) {
 #if CONFIG_COMPANION_STANDALONE
                 const auto decision = standalone.Decide(now, wifi.IsConnected() && !wifi_stop_pending,
                     CompanionSessionProbe::IsConfigured(), CompanionSessionProbe::AdmissionOpen(now));
-                if (kAutomaticWake && decision == companion_standalone::Policy::Decision::Cloud && begin_live_capture(true)) {
-                    ESP_LOGI("LiveConversation", "TRIGGER request=%lu wake_count=%lu reused=0 mono_us=%s",
-                        static_cast<unsigned long>(live_capture->request()), static_cast<unsigned long>(handled_wakes), companion_log::Decimal(esp_timer_get_time()).data());
-                } else if (kAutomaticWake && decision == companion_standalone::Policy::Decision::Cloud && begin_question(now, "voice_question")) {
-                    conversation_capture = conversation_capture_autonomous = true;
-                    ESP_LOGI("Standalone", "TRIGGER cycle=%lu wake_count=%lu source=model", static_cast<unsigned long>(cycle.started()), static_cast<unsigned long>(handled_wakes));
+                if (kAutomaticWake && decision == companion_standalone::Policy::Decision::Cloud) {
+                    if (begin_field_prepare(true)) {
+                        ESP_LOGI("FieldMode", "WAKE accepted=1 preparing=%d microphone=%d", field_startup.active(), live_ui_active);
+                    } else {
+                        const auto prepared = CompanionSessionProbe::GetCloudPrepareResult();
+                        ESP_LOGI("FieldMode", "WAKE accepted=0 prepare_retry_ms=%u", prepared.retry_ms);
+                        if (prepared.state == CompanionSessionProbe::CloudPrepareState::Failed) note_failure(prepared.reason, now);
+                        arm_wake();
+                    }
                 } else {
                     ESP_LOGI("Standalone", "WAKE_LOCAL reason=%s", !kAutomaticWake ? "diagnostic_fixture" : decision == companion_standalone::Policy::Decision::Cloud ? "local_busy" : companion_standalone::DecisionName(decision));
                     begin_cycle(now, "voice");
@@ -862,6 +1060,14 @@ const char* WifiEventName(WifiEvent event) {
 
         char command = 0;
         if (read(STDIN_FILENO, &command, 1) == 1) {
+#if CONFIG_COMPANION_STANDALONE
+            if (field_wifi.Active() && command != 'x' && command != 's' && command != 'h' &&
+                    command != '\n' && command != '\r' && command != ' ') {
+                ESP_LOGW("FieldMode", "COMMAND_REJECTED reason=wifi_setup_active");
+                vTaskDelay(pdMS_TO_TICKS(1));
+                continue;
+            }
+#endif
 #if CONFIG_COMPANION_STANDALONE && COMPANION_QUESTION_FIXTURE
             if (barge_fixture_active && command != 's' && command != '=') {
                 if (command == 'x') CancelBargeInFixture();
@@ -905,8 +1111,18 @@ const char* WifiEventName(WifiEvent event) {
                     break;
 #endif
 #if CONFIG_COMPANION_STANDALONE
+                case 'J':
+                    if (!begin_field_prepare(false, "manual")) ESP_LOGW("FieldMode", "PREPARE_REJECTED reason=busy_or_offline");
+                    break;
+                case 'W':
+                    field_wifi.Request();
+                    break;
                 case 'p':
-                    if (live_ui_active && CompanionSessionProbe::GetVoiceStage() == CompanionSessionProbe::VoiceStage::WarmIdle) {
+                    if (field_startup.active()) {
+                        cancel_field_prepare();
+                        standalone.Pause(now);
+                        ESP_LOGI("Standalone", "CONTROL paused=1 lease_ms=10000");
+                    } else if (live_ui_active && CompanionSessionProbe::GetVoiceStage() == CompanionSessionProbe::VoiceStage::WarmIdle) {
                         live_pause_pending = true; CompanionSessionProbe::CancelQuestion();
                         audio.EnableWakeWordDetection(false); wake_armed = false;
                     } else if (!manual_voice_active && !capture_request_pending && cycle.state() == LocalCompanionState::Idle && !CompanionSessionProbe::IsBusy()) {
@@ -1031,6 +1247,14 @@ const char* WifiEventName(WifiEvent event) {
                     } else if (CompanionSessionProbe::RequestVoice()) {
                         manual_voice_active = true; manual_voice_speaking = false;
                         audio.EnableWakeWordDetection(false); wake_armed = false;
+#if CONFIG_COMPANION_STANDALONE
+                        audio.PrepareConnectionCue(companion_connection_cue::kManualRequest);
+                        if (audio.TryPlayConnectionCue(companion_connection_cue::kManualRequest,
+                                companion_connection_cue::kPcm.data(), companion_connection_cue::kPcm.size(), false)) {
+                            ESP_LOGI("CompanionVoice", "CONNECTION_CUE started=1 manual_greeting=1 samples=%u no_audio_upload=1",
+                                static_cast<unsigned>(companion_connection_cue::kPcm.size()));
+                        }
+#endif
                         SetFace(display, FaceState::Listening, "connecting/Gemini-greeting", "CONNECTING");
                         ESP_LOGI("CompanionVoice", "UI state=CONNECTING wake_armed=0");
                     }
@@ -1039,6 +1263,17 @@ const char* WifiEventName(WifiEvent event) {
                 case 'h': PrintHelp(); break;
                 case 'n': begin_cycle(now, "serial"); break;
                 case 'x':
+#if CONFIG_COMPANION_STANDALONE
+                    if (field_wifi.Active()) {
+                        field_wifi.Cancel();
+                        break;
+                    }
+                    if (field_startup.active()) {
+                        cancel_field_prepare(); arm_wake();
+                        ESP_LOGI("FieldMode", "PREPARE_CANCELLED microphone=0");
+                        break;
+                    }
+#endif
 #if CONFIG_COMPANION_CLOUD_WAKE
                     if (cloud_wake.waiting()) {
                         cloud_wake.Disarm(); CompanionSessionProbe::SetQuestionCaptureGuard(false);
@@ -1079,7 +1314,8 @@ const char* WifiEventName(WifiEvent event) {
 #if CONFIG_COMPANION_STANDALONE
                     ESP_LOGI("Standalone", "STATUS paused=%d wifi_wanted=%d cooldown_ms=%u admission_open=%d",
                         standalone.paused(), standalone.wifi_wanted(), standalone.cooldown_ms(now), CompanionSessionProbe::AdmissionOpen(now));
-                    ESP_LOGI("Standalone", "FEATURE version=1 boot_wifi=1 auto_wake=%d max_turns=2 pc_heartbeat=0 control_lease_ms=10000 failure_cooldown_ms=30000", kAutomaticWake);
+                    ESP_LOGI("Standalone", "FEATURE version=1 boot_wifi=1 auto_wake=%d max_turns=2 pc_heartbeat=0 control_lease_ms=10000 failure_cooldown_ms=5000", kAutomaticWake);
+                    PrintResponsePolicy();
 #endif
 #if CONFIG_COMPANION_CLOUD_WAKE
                     ESP_LOGI("CloudWake", "STATUS armed=%d", cloud_wake.waiting());
@@ -1122,6 +1358,7 @@ const char* WifiEventName(WifiEvent event) {
                 case 'o':
 #if CONFIG_COMPANION_STANDALONE
                     standalone.NetworkCommand(false);
+                    cancel_field_prepare();
 #endif
 #if CONFIG_COMPANION_FOLLOWUP
                     if (wifi_active && (conversation_active_ui
@@ -1169,6 +1406,15 @@ const char* WifiEventName(WifiEvent event) {
                     wifi.GetIpAddress().c_str(), wifi.GetRssi(), kCloudMode);
             } else {
                 ESP_LOGI(kTag, "WIFI disconnected; local audio/display/wake continue");
+                // Initial Wi-Fi association and intentional shutdown are quiet.
+                if (!wifi_stop_pending
+#if CONFIG_COMPANION_STANDALONE
+                    && standalone.wifi_wanted() && !field_wifi.Active()
+#endif
+                ) note_failure("wifi_lost", now);
+#if CONFIG_COMPANION_STANDALONE
+                cancel_field_prepare();
+#endif
             }
         }
         if (now >= memory_deadline) {
@@ -1177,12 +1423,167 @@ const char* WifiEventName(WifiEvent event) {
         }
 #if CONFIG_COMPANION_STANDALONE
         if (!manual_voice_active && !capture_request_pending && cycle.state() == LocalCompanionState::Idle && !face_step) {
-            const char* status = standalone.paused() ? "READY" : !standalone.wifi_wanted() ? "LOCAL" :
+            const auto prepare = CompanionSessionProbe::GetCloudPrepareResult();
+            const char* status = field_wifi.Active() ? "WIFI SETUP" : field_startup.active() ? "VOICE WARMING" :
+                standalone.paused() ? "READY" : !standalone.wifi_wanted() ? "LOCAL" :
                 !wifi.IsConnected() ? "WIFI..." : !CompanionSessionProbe::IsConfigured() ? "SETUP" :
+                prepare.state == CompanionSessionProbe::CloudPrepareState::Failed && prepare.retry_ms ? "VOICE OFFLINE" :
                 standalone.cooldown_ms(now) || !CompanionSessionProbe::AdmissionOpen(now) ? "WAIT" : "READY";
-            if (!idle_status || std::strcmp(idle_status, status)) { display.SetStatus(status); idle_status = status; }
+            if (!idle_status || std::strcmp(idle_status, status)) { SetStatus(display, status); idle_status = status; }
         } else idle_status = nullptr;
 #endif
+#if CONFIG_COMPANION_GEMINI_VOICE_PROBE
+        const auto outcome = CompanionSessionProbe::GetLastDiagnosticResult();
+        if (outcome.sequence != diagnostic_result_sequence) {
+            diagnostic_result_sequence = outcome.sequence;
+            if (outcome.ok) {
+                failure_notice.Clear();
+                last_failure_label = nullptr;
+            } else note_failure(companion_feedback::DiagnosticReason(outcome.reason, outcome.cleanup_reason, outcome.http).data(), now);
+        }
+#endif
+        // AudioService owns output and rejects tones while capture/playback is
+        // active. The UI keeps at most one recent notice, never a beep backlog.
+        const auto error_tone = failure_notice.Pending(now);
+        if (error_tone != companion_feedback::ErrorTone::None && !manual_voice_active &&
+            !capture_request_pending && !calibration_lease.held() && !face_step &&
+            cycle.state() == LocalCompanionState::Idle
+#if CONFIG_COMPANION_MICROPHONE_PREP
+            && !CompanionSessionProbe::IsBusy()
+#endif
+#if CONFIG_COMPANION_STANDALONE
+            && !live_cleanup_id && !field_wifi.Active()
+#endif
+            && audio.TryPlayErrorTone(error_tone)) {
+            failure_notice.Played(now);
+            ESP_LOGI("Diagnostics", "ERROR_TONE category=%u duration_ms=%u", static_cast<unsigned>(error_tone),
+                static_cast<unsigned>(companion_feedback::ToneSamples(error_tone) * 1000 / companion_feedback::kToneSampleRate));
+        }
+
+        if (now >= diagnostics_due) {
+            diagnostics_due = now + 200000;
+#if CONFIG_COMPANION_STANDALONE
+            if (field_wifi.Active()) {
+                const auto setup = field_wifi.GetView();
+                SetStatus(display, "WIFI SETUP");
+                if (setup.stage == companion_field_wifi::Stage::Setup) {
+                    char password_line[20]{};
+                    std::snprintf(password_line, sizeof(password_line), "Pass %s", setup.password);
+                    display.SetDiagnostics(setup.ssid, password_line, setup.url);
+                } else {
+                    display.SetDiagnostics("Please wait", "Switching WiFi", "No audio upload");
+                }
+                // Setup credentials belong only on the physical screen, never
+                // in the generic SCREEN log below or a diagnostic report.
+                vTaskDelay(pdMS_TO_TICKS(20));
+                continue;
+            }
+#endif
+            char link[32]{}, detail[40]{}, hint[32]{};
+            const auto step_seconds = static_cast<unsigned>(std::max<std::int64_t>(0, now - diagnostic_state_started_us) / 1000000);
+            const char* network = !wifi_active || wifi_stop_pending ? "WiFi off" : wifi.IsConnected() ? "WiFi OK" : "WiFi joining";
+#if CONFIG_COMPANION_FOLLOWUP
+            const auto turn = CompanionSessionProbe::ConversationTurn();
+            if (CompanionSessionProbe::ConversationActive()) std::snprintf(link, sizeof(link), "%s  T%u", network, turn);
+            else
+#endif
+            std::snprintf(link, sizeof(link), "%s", network);
+            const char* explanation = "Local audio";
+            std::snprintf(hint, sizeof(hint), "Step %us", step_seconds);
+            const auto is_status = [&](const char* value) { return !std::strcmp(diagnostic_status, value); };
+#if CONFIG_COMPANION_SESSION_PROBE
+            const auto phase = CompanionSessionProbe::GetConnectionPhase();
+            const auto connection_detail = [&]() {
+                using Phase = CompanionSessionProbe::ConnectionPhase;
+                switch (phase) {
+                    case Phase::TimeSync: return "Clock sync";
+                    case Phase::CloudWarmup: return "Starting voice";
+                    case Phase::Session: return "Session ticket";
+                    case Phase::Transport: return "Cloud link";
+                    case Phase::Setup: return "Gemini setup";
+                    case Phase::Ready: return "Sending audio";
+                    case Phase::Idle: return "Starting cloud";
+                }
+                return "Starting cloud";
+            };
+#endif
+            if (is_status("ASK NOW") || is_status("FOLLOWUP")) {
+                explanation = "Mic listening";
+#if CONFIG_COMPANION_STANDALONE
+                if (live_capture && !live_capture->finished.load(std::memory_order_acquire) && live_capture->speech_started.load())
+                    explanation = "Speech detected";
+#endif
+            }
+#if CONFIG_COMPANION_STANDALONE
+            else if (is_status("VOICE WARMING")) {
+                const auto prepare = CompanionSessionProbe::GetCloudPrepareResult();
+                explanation = phase == CompanionSessionProbe::ConnectionPhase::TimeSync ? "Clock sync" : "Starting voice";
+                std::snprintf(hint, sizeof(hint), "Wait %lus, mic off", static_cast<unsigned long>(prepare.elapsed_ms / 1000));
+            } else if (is_status("VOICE OFFLINE")) {
+                const auto prepare = CompanionSessionProbe::GetCloudPrepareResult();
+                explanation = last_failure_label ? last_failure_label : "Voice unavailable";
+                std::snprintf(hint, sizeof(hint), "Retry in %lus", static_cast<unsigned long>((prepare.retry_ms + 999) / 1000));
+            }
+#endif
+            else if (is_status("LISTENING")) explanation = "Mic warming up";
+            else if (is_status("CONNECTING")) {
+#if CONFIG_COMPANION_SESSION_PROBE
+                explanation = connection_detail();
+#else
+                explanation = "Cloud link";
+#endif
+            } else if (is_status("THINKING")) explanation = "Gemini reply";
+            else if (is_status("QUEUED")) explanation = "Voice queue";
+            else if (is_status("VOICE")) explanation = "Cloning voice";
+            else if (is_status("SPEAKING")) {
+#if CONFIG_COMPANION_STANDALONE
+                explanation = live_ui_active ? "Speak to cut in" : "Playing reply";
+#else
+                explanation = "Playing reply";
+#endif
+            } else if (is_status("WAIT")) {
+                explanation = last_failure_label ? last_failure_label : "Retry delay";
+                unsigned remaining_ms = 0;
+#if CONFIG_COMPANION_STANDALONE
+                remaining_ms = standalone.cooldown_ms(now);
+#endif
+#if CONFIG_COMPANION_SESSION_PROBE
+                remaining_ms = std::max(remaining_ms, static_cast<unsigned>(CompanionSessionProbe::RetryRemainingMs(now)));
+#endif
+                std::snprintf(hint, sizeof(hint), "Retry in %us", (remaining_ms + 999) / 1000);
+            } else if (is_status("WIFI...")) explanation = "Joining network";
+            else if (is_status("SETUP")) {
+                explanation = "Needs credential";
+                std::snprintf(hint, sizeof(hint), "Use PC setup");
+            } else if (is_status("LOCAL")) {
+                explanation = "Cloud disabled";
+                std::snprintf(hint, sizeof(hint), "Wake stays local");
+            } else if (is_status("READY")) {
+                explanation = "Wake armed";
+#if CONFIG_COMPANION_STANDALONE
+                if (live_ui_active) explanation = "Session open";
+                if (standalone.paused()) explanation = "PC control";
+#endif
+                std::snprintf(hint, sizeof(hint), "Say Hi ESP");
+                if (last_failure_label && now < failure_visible_until) {
+                    explanation = last_failure_label;
+                    std::snprintf(hint, sizeof(hint), "Last error above");
+                }
+            } else if (is_status("CUE")) explanation = "Local cue";
+#if CONFIG_COMPANION_GEMINI_VOICE_PROBE
+            if (manual_voice_active && CompanionSessionProbe::GetVoiceStage() == CompanionSessionProbe::VoiceStage::Finished)
+                explanation = "Audio cleanup";
+#endif
+            std::snprintf(detail, sizeof(detail), "%s", explanation);
+            display.SetDiagnostics(link, detail, hint);
+            static char logged_status[24]{}, logged_link[32]{}, logged_detail[40]{};
+            if (std::strcmp(logged_status, diagnostic_status) || std::strcmp(logged_link, link) || std::strcmp(logged_detail, detail)) {
+                std::snprintf(logged_status, sizeof(logged_status), "%s", diagnostic_status);
+                std::snprintf(logged_link, sizeof(logged_link), "%s", link);
+                std::snprintf(logged_detail, sizeof(logged_detail), "%s", detail);
+                ESP_LOGI("Diagnostics", "SCREEN state=%s link=%s detail=%s hint=%s", logged_status, logged_link, logged_detail, hint);
+            }
+        }
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 }

@@ -1,8 +1,12 @@
 # ESP32 Companion
 
-A standalone voice companion for one fixed XIAO ESP32-S3: local **Hi, E-S-P** wake detection, a 16 kHz I2S microphone, a 24 kHz speaker, and an animated SSD1306 OLED face. Saved Wi-Fi starts at boot. Our Cloudflare Worker authenticates the device and configures Gemini Live sessions. In the currently deployed cloned-voice mode, audio travels through the Worker and a Cloudflare Tunnel to the Windows voice bridge. Gemini handles conversation and the private character instruction; local XTTS v2 generates speech from private reference recordings. Direct Gemini audio remains available when the bridge configuration is removed.
+A standalone voice companion for one XIAO ESP32-S3 with local **Hi, E-S-P** wake detection, a 16 kHz I2S microphone, a 24 kHz speaker and an SSD1306 OLED diagnostic screen. Saved Wi-Fi starts at boot. Cloudflare authenticates the robot and supplies the personality. Gemini Live handles conversation. Modal A10 hosts the bridge, XTTS v2 cloned voice and effects.
 
-The normal workflow connects while recording, streams accepted microphone audio and reply PCM, and ends a question after 600 ms of detected silence. It waits up to ten seconds for initial or follow-up speech, then retains up to ten seconds of the accepted utterance including pre-roll. Sessions have no turn-count cap, retain a 30-second idle window, and have a four-minute local lifetime. The response timeout remains 30 seconds. Quiet is discarded locally. The robot works from a separate USB power supply without a PC arm or heartbeat; cloned-voice mode requires the Windows voice host to remain awake and signed in. Capture shift remains 15; wake conversion remains 12. Speaker output defaults to 100/100, and speech PCM no longer has the legacy half-amplitude reduction.
+**Everyday use** requires only power and internet-connected Wi-Fi. The robot prepares the cloud at boot or on voice demand, shows **VOICE WARMING** and waits for readiness before capturing audio or requesting session credentials. Wait for **ASK NOW** before speaking. The GPU can sleep after 60 seconds of inactivity. Hold BOOT for three seconds while powered for protected phone Wi-Fi setup. [Field operation and setup](docs/ESP32_FIELD_MODE.md) · [Startup measurements](docs/MODAL_STARTUP.md)
+
+**Windows controls** are in the **ESP32 Voice Server** Desktop folder and the project's [Voice Server](Voice%20Server/) folder. Use **Enable On Demand** to restore normal access after **Close Server**, **Open Now (15 min)** to warm the voice for a demo, and **Check Status** to inspect access without waking the GPU. No Windows startup task is required or installed. See the [operator guide](docs/MODAL_RUNBOOK.md) for sign-in and reinstallation.
+
+The normal workflow connects while recording, streams accepted microphone audio and reply PCM, and ends a question after 600 ms of detected silence. It waits up to ten seconds for initial or follow-up speech, then retains up to ten seconds of the accepted utterance including pre-roll. Sessions have no turn-count cap, retain a 30-second idle window, and have a four-minute local lifetime. After speech ends, replies allow 12 seconds for first audio, 8 seconds without further PCM progress and 25 seconds for generation; normal failure WAIT is five seconds. Quiet is discarded locally. The robot works from a separate USB power supply without a PC arm or heartbeat; the local cloned-voice route requires the Windows voice host to remain awake and signed in. Capture shift remains 15; wake conversion remains 12. Speaker output defaults to 85/100, and speech PCM no longer has the legacy half-amplitude reduction.
 
 **Platform specialization, 2026-11-19:** the upstream application, activation/OTA, MQTT, MCP and generic hardware paths have been removed. Standalone is now the default build. Local diagnostics, calibration, recovery checks and synthetic test profiles remain because they support this implementation. [Changes and validation](docs/PLATFORM_SPECIALIZATION.md).
 
@@ -14,10 +18,18 @@ Generated builds and their sdkconfig default to `%LOCALAPPDATA%/ESP32_Companion/
 
 - [Hardware and wiring](docs/HARDWARE.md)
 - [Standalone behavior and physical test procedure](docs/ESP32_STANDALONE.md)
+- [Wi-Fi-only field mode and phone network setup](docs/ESP32_FIELD_MODE.md)
 - [Response performance audit and optimization plan](docs/PERFORMANCE.md)
 - [Speech barge-in and acoustic verification](docs/BARGE_IN.md)
 - [Current voice architecture and Mermaid diagrams](docs/VOICE_ARCHITECTURE.md)
-- [Voice bridge setup, startup and recovery](docs/VOICE_BRIDGE.md)
+- [Manual rollback to the Windows voice bridge](docs/VOICE_BRIDGE.md)
+- [Modal PC-independent voice trial results](docs/MODAL_TRIAL_RESULTS.md), [startup measurements](docs/MODAL_STARTUP.md), and [runbook](docs/MODAL_RUNBOOK.md)
+- [Private VPC route for local hosting](docs/WORKERS_VPC_VOICE.md)
+- [Local streaming voice benchmarks and phrase cache](docs/VOICE_LATENCY.md)
+- [WAIT/CONNECTING meanings and startup order](docs/CONNECTION_RECOVERY.md)
+- [Diagnostic screen and failure beeps](docs/DEVICE_DIAGNOSTICS.md)
+- [Workers AI voice: architecture and free allowance](docs/WORKERS_AI_VOICE.md)
+- [Free credits and paid cloud voice options](docs/CLOUD_VOICE_OPTIONS.md)
 - [Private character configuration](docs/CHARACTER_PROFILE.md) and [voice preparation](docs/CHARACTER_VOICE.md)
 - [Microphone calibrator](docs/MICROPHONE_CALIBRATOR.md)
 - [Upload recovery and its observed limits](docs/UPLOAD_RECOVERY.md)
@@ -38,7 +50,7 @@ Double-click these CMD launchers in the project folder. The programs and their s
 | Wake question | [Open Robot Wake Test.cmd](Open%20Robot%20Wake%20Test.cmd) | `tools/robot_wake_test.py` |
 | Live observer | [Open Robot Live Observer.cmd](Open%20Robot%20Live%20Observer.cmd) | `tools/robot_live_observer.py` |
 
-The five Desktop icons are Windows shortcuts to these same project programs. Copies are saved in `tools/desktop-shortcuts/`, so the Desktop shortcuts can be deleted. Continue opening the tests with the CMD launchers above. The saved shortcuts retain this computer's original absolute paths; the CMD launchers locate the programs relative to the project folder.
+Five older test shortcuts are saved in `tools/desktop-shortcuts/`. They retain this computer's original absolute paths. The CMD launchers above locate the programs relative to the project folder.
 
 ## Offline checks
 

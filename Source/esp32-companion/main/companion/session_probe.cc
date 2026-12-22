@@ -1,6 +1,9 @@
 #include "session_probe.h"
 #include "session_policy.h"
 #include "numeric_log.h"
+#if CONFIG_COMPANION_STANDALONE
+#include "cloud_prepare_policy.h"
+#endif
 #if CONFIG_COMPANION_GEMINI_SETUP_PROBE
 #include "gemini_setup.h"
 #endif
@@ -71,6 +74,16 @@ const char* KindName(Kind kind) {
 bool IsQuestion(Kind kind) { return kind == Kind::Question || kind == Kind::Fixture || IsConversation(kind); }
 std::atomic<bool> busy{false};
 std::atomic<bool> device_configured{false};
+std::atomic<CompanionSessionProbe::ConnectionPhase> connection_phase{CompanionSessionProbe::ConnectionPhase::Idle};
+std::mutex last_diagnostic_mutex;
+CompanionSessionProbe::LastDiagnosticResult last_diagnostic;
+#if CONFIG_COMPANION_STANDALONE
+constexpr char kPrepareUrl[] = "https://esp32-companion-control.stiener.workers.dev/device/prepare";
+std::mutex cloud_prepare_mutex;
+CompanionSessionProbe::CloudPrepareResult cloud_prepare_result;
+std::atomic<bool> cloud_prepare_cancelled{false};
+std::int64_t cloud_prepare_started_us = 0, cloud_ready_until_us = 0, cloud_retry_until_us = 0;
+#endif
 #if CONFIG_COMPANION_MICROPHONE_PREP
 std::atomic<bool> calibration_guard{false};
 #endif
@@ -203,7 +216,7 @@ std::int64_t UnixTimeUs() {
     return gettimeofday(&now, nullptr) == 0 ? static_cast<std::int64_t>(now.tv_sec) * 1000000 + now.tv_usec : 0;
 }
 
-bool EnsureTime() {
+bool EnsureTime(const std::atomic<bool>* cancelled = nullptr) {
     // Only the admitted session task accesses this cache. A recent successful
     // sync avoids a network round trip while retaining strict token/TLS dates.
     static companion_session::RecentTimeSync recent_sync;
@@ -223,7 +236,16 @@ bool EnsureTime() {
             static_cast<unsigned long>((esp_timer_get_time() - started) / 1000));
         return false;
     }
-    const auto error = esp_netif_sntp_sync_wait(pdMS_TO_TICKS(15000));
+    esp_err_t error = ESP_ERR_TIMEOUT;
+    if (cancelled) {
+        // Preparation may be cancelled to enter Wi-Fi setup. Keep SNTP under
+        // the same single TLS/session owner, but make this wait interruptible.
+        const auto until = esp_timer_get_time() + 15000000;
+        while (!cancelled->load() && esp_timer_get_time() < until) {
+            error = esp_netif_sntp_sync_wait(pdMS_TO_TICKS(250));
+            if (error != ESP_ERR_TIMEOUT) break;
+        }
+    } else error = esp_netif_sntp_sync_wait(pdMS_TO_TICKS(15000));
     esp_netif_sntp_deinit();
     const auto after = std::time(nullptr);
     const bool ok = recent_sync.Complete(error == ESP_OK, esp_timer_get_time(), UnixTimeUs());
@@ -233,13 +255,161 @@ bool EnsureTime() {
     return ok;
 }
 
+#if CONFIG_COMPANION_STANDALONE
+struct PrepareHttpResult {
+    companion_prepare::Reply reply{};
+    int http = 0;
+    const char* reason = "cloud_prepare_network";
+    bool transient = false;
+};
+
+PrepareHttpResult FetchCloudPreparation(std::int64_t attempt_deadline) {
+    PrepareHttpResult result;
+    if (cloud_prepare_cancelled.load()) { result.reason = "cancelled"; return result; }
+    if (!WifiManager::GetInstance().IsConnected()) { result.reason = "wifi_lost"; return result; }
+    Credential credential;
+    if (!LoadCredential(credential)) { result.reason = "credential_required"; return result; }
+    const auto request_deadline = std::min<std::int64_t>(attempt_deadline,
+        esp_timer_get_time() + companion_prepare::kHttpTimeoutMs * 1000LL);
+    Headers headers;
+    esp_http_client_config_t config{};
+    config.url = kPrepareUrl;
+    config.method = HTTP_METHOD_POST;
+    config.timeout_ms = companion_prepare::RemainingMs(request_deadline, esp_timer_get_time());
+    if (!config.timeout_ms) { result.reason = "cloud_prepare_timeout"; return result; }
+    config.crt_bundle_attach = esp_crt_bundle_attach;
+    config.skip_cert_common_name_check = false;
+    config.disable_auto_redirect = true;
+    config.buffer_size = 1024;
+    config.buffer_size_tx = 1024;
+    config.event_handler = OnHttpEvent;
+    config.user_data = &headers;
+    config.user_agent = "ESP32-Companion-Prepare/0.1";
+    HttpClient client;
+    client.handle = esp_http_client_init(&config);
+    if (!client.handle) { result.reason = "allocation_failed"; return result; }
+    Authorization authorization;
+    std::memcpy(authorization.value, "Bearer ", 7);
+    std::memcpy(authorization.value + 7, credential.value, 64);
+    if (esp_http_client_set_header(client.handle, "Authorization", authorization.value) != ESP_OK ||
+        esp_http_client_set_header(client.handle, "Content-Length", "0") != ESP_OK) {
+        result.reason = "header_failed"; return result;
+    }
+    if (esp_http_client_open(client.handle, 0) != ESP_OK) {
+        result.transient = true; return result;
+    }
+    auto remaining_ms = companion_prepare::RemainingMs(request_deadline, esp_timer_get_time());
+    if (!remaining_ms || cloud_prepare_cancelled.load()) {
+        result.reason = cloud_prepare_cancelled.load() ? "cancelled" : "cloud_prepare_network";
+        result.transient = !cloud_prepare_cancelled.load(); return result;
+    }
+    esp_http_client_set_timeout_ms(client.handle, remaining_ms);
+    const auto length = esp_http_client_fetch_headers(client.handle);
+    result.http = esp_http_client_get_status_code(client.handle);
+    if (length < 0) { result.transient = true; return result; }
+    if (result.http == 401 || result.http == 403) { result.reason = "cloud_prepare_unauthorized"; return result; }
+    if (!headers.Valid() || length > static_cast<std::int64_t>(companion_prepare::kBodyLimit)) {
+        result.reason = "cloud_prepare_invalid"; return result;
+    }
+    struct Body {
+        char data[companion_prepare::kBodyLimit + 2]{};
+        ~Body() { mbedtls_platform_zeroize(data, sizeof(data)); }
+    } body;
+    std::size_t used = 0;
+    while (true) {
+        if (cloud_prepare_cancelled.load()) { result.reason = "cancelled"; return result; }
+        remaining_ms = companion_prepare::RemainingMs(request_deadline, esp_timer_get_time());
+        if (!remaining_ms) { result.transient = true; return result; }
+        esp_http_client_set_timeout_ms(client.handle, std::min<std::uint32_t>(1000, remaining_ms));
+        const auto count = esp_http_client_read(client.handle, body.data + used,
+            companion_prepare::kBodyLimit + 1 - used);
+        if (count < 0) { result.transient = true; return result; }
+        used += count;
+        if (used > companion_prepare::kBodyLimit) { result.reason = "cloud_prepare_invalid"; return result; }
+        if (!count) {
+            if (esp_http_client_is_complete_data_received(client.handle)) break;
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    }
+    result.reply = companion_prepare::Parse(result.http, std::string_view(body.data, used), headers.retry);
+    result.reason = result.reply.kind == companion_prepare::ReplyKind::Ready ? "ready" :
+        result.reply.kind == companion_prepare::ReplyKind::Warming ? "warming" :
+        result.reply.kind == companion_prepare::ReplyKind::Throttled ? "cloud_prepare_rate_limited" :
+        result.reply.kind == companion_prepare::ReplyKind::Unavailable ? "cloud_prepare_unavailable" : "cloud_prepare_invalid";
+    return result;
+}
+
+void RunCloudPreparation() {
+    using State = CompanionSessionProbe::CloudPrepareState;
+    using Kind = companion_prepare::ReplyKind;
+    std::int64_t started;
+    { std::lock_guard<std::mutex> lock(cloud_prepare_mutex); started = cloud_prepare_started_us; }
+    companion_prepare::Budget budget(started);
+    PrepareHttpResult result;
+    std::uint32_t cooldown_ms = companion_prepare::kFailureCooldownMs;
+    CompanionSessionProbe::SetConnectionPhase(CompanionSessionProbe::ConnectionPhase::TimeSync);
+    const bool time_ready = EnsureTime(&cloud_prepare_cancelled);
+    if (!time_ready) result.reason = "time_sync_failed";
+    else {
+        CompanionSessionProbe::SetConnectionPhase(CompanionSessionProbe::ConnectionPhase::CloudWarmup);
+        while (!cloud_prepare_cancelled.load() && !budget.Expired(esp_timer_get_time())) {
+            result = FetchCloudPreparation(budget.deadline());
+            {
+                std::lock_guard<std::mutex> lock(cloud_prepare_mutex);
+                cloud_prepare_result.http = result.http;
+            }
+            if (result.reply.kind == Kind::Ready) break;
+            std::uint32_t delay_ms = companion_prepare::kPollMs;
+            if (result.reply.kind == Kind::Warming) budget.ReceivedWarming();
+            else if (!result.transient || !budget.TransportFailureCanRetry()) {
+                if (result.reply.retry_ms) cooldown_ms = result.reply.retry_ms;
+                break;
+            }
+            const auto delay_until = esp_timer_get_time() +
+                budget.Delay(delay_ms, esp_timer_get_time()) * 1000LL;
+            while (!cloud_prepare_cancelled.load() && esp_timer_get_time() < delay_until) {
+                if (!WifiManager::GetInstance().IsConnected()) break;
+                vTaskDelay(pdMS_TO_TICKS(100));
+            }
+        }
+    }
+    const auto finished = esp_timer_get_time();
+    const bool wifi_ready = WifiManager::GetInstance().IsConnected();
+    CompanionSessionProbe::SetConnectionPhase(CompanionSessionProbe::ConnectionPhase::Idle);
+    {
+        std::lock_guard<std::mutex> lock(cloud_prepare_mutex);
+        const bool cancelled = cloud_prepare_cancelled.load();
+        const bool ready = !cancelled && !budget.Expired(finished) && result.reply.kind == Kind::Ready && wifi_ready;
+        cloud_ready_until_us = ready ? finished + companion_prepare::kReadyFreshUs : 0;
+        cloud_retry_until_us = ready || cancelled ? 0 : finished + cooldown_ms * 1000LL;
+        // FetchCloudPreparation has destroyed its HTTP/TLS owner before this
+        // release. Publish Ready only after admission can acquire that owner.
+        busy.store(false);
+        cloud_prepare_result.state = cancelled ? State::Idle : ready ? State::Ready : State::Failed;
+        ++cloud_prepare_result.sequence;
+        cloud_prepare_result.http = result.http;
+        cloud_prepare_result.elapsed_ms = static_cast<std::uint32_t>((finished - started) / 1000);
+        cloud_prepare_result.retry_ms = ready || cancelled ? 0 : cooldown_ms;
+        const char* reason = cancelled ? "cancelled" : ready ? "ready" :
+            budget.Expired(finished) ? "cloud_prepare_timeout" : !wifi_ready ? "wifi_lost" : result.reason;
+        std::snprintf(cloud_prepare_result.reason, sizeof(cloud_prepare_result.reason), "%s", reason);
+        ESP_LOGI("CloudPrepare", "RESULT state=%u http=%d reason=%s elapsed_ms=%lu cooldown_ms=%lu no_audio_upload=1 no_session=1",
+            static_cast<unsigned>(cloud_prepare_result.state), result.http, reason,
+            static_cast<unsigned long>(cloud_prepare_result.elapsed_ms), static_cast<unsigned long>(cloud_prepare_result.retry_ms));
+    }
+    vTaskDelete(nullptr);
+}
+#endif
+
 Result FetchSession(Kind kind, ResponseBody& body, std::string_view& temporary) {
     Result result;
     if (!WifiManager::GetInstance().IsConnected()) { result.reason = "wifi_required"; return result; }
     Credential credential;
     if (kind != Kind::Missing && !LoadCredential(credential)) { result.reason = "credential_required"; return result; }
+    CompanionSessionProbe::SetConnectionPhase(CompanionSessionProbe::ConnectionPhase::TimeSync);
     if (!EnsureTime()) { result.reason = "time_sync_failed"; return result; }
     ESP_LOGI(kTag, "TIME ready certificate_dates=verified");
+    CompanionSessionProbe::SetConnectionPhase(CompanionSessionProbe::ConnectionPhase::Session);
     if (!body.Allocate()) { result.reason = "allocation_failed"; return result; }
     Headers headers;
     esp_http_client_config_t config{};
@@ -410,6 +580,7 @@ bool Request(Kind kind, [[maybe_unused]] std::uint32_t capture_id = 0
     if (esp_timer_get_time() < retry_until_us.load()) { ESP_LOGW(kTag, "REQUEST_REJECTED reason=retry_window"); return false; }
     bool expected = false;
     if (!busy.compare_exchange_strong(expected, true)) { ESP_LOGW(kTag, "REQUEST_REJECTED reason=busy"); return false; }
+    CompanionSessionProbe::SetConnectionPhase(CompanionSessionProbe::ConnectionPhase::TimeSync);
 #if CONFIG_COMPANION_GEMINI_VOICE_PROBE
     if (kind == Kind::Voice || IsQuestion(kind)) voice_stage.store(IsLiveConversation(kind)
         ? CompanionSessionProbe::VoiceStage::LiveListening : CompanionSessionProbe::VoiceStage::Connecting);
@@ -513,6 +684,21 @@ bool Request(Kind kind, [[maybe_unused]] std::uint32_t capture_id = 0
             KindName(kind), result.ok, result.http_status, result.reason,
             static_cast<unsigned>(result.metadata.temporary_bytes), result.metadata.start_in_seconds,
             result.metadata.expires_in_seconds, static_cast<unsigned long>((esp_timer_get_time() - started) / 1000));
+        CompanionSessionProbe::SetConnectionPhase(CompanionSessionProbe::ConnectionPhase::Idle);
+        if (kind == Kind::Voice || IsQuestion(kind)) {
+            // Publish only the final outcome, after transport/audio cleanup.
+            // Copy the reason so the UI never borrows a task-owned pointer.
+            std::lock_guard<std::mutex> lock(last_diagnostic_mutex);
+            ++last_diagnostic.sequence;
+            last_diagnostic.ok = result.ok;
+            last_diagnostic.http = result.http_status;
+            std::snprintf(last_diagnostic.reason, sizeof(last_diagnostic.reason), "%s", result.reason);
+            const char* cleanup_reason = "none";
+#if CONFIG_COMPANION_FOLLOWUP
+            if (IsConversation(kind)) cleanup_reason = result.conversation.cleanup_reason;
+#endif
+            std::snprintf(last_diagnostic.cleanup_reason, sizeof(last_diagnostic.cleanup_reason), "%s", cleanup_reason);
+        }
         busy.store(false);
 #if CONFIG_COMPANION_GEMINI_VOICE_PROBE
         if (kind == Kind::Voice || IsQuestion(kind)) voice_stage.store(CompanionSessionProbe::VoiceStage::Finished);
@@ -520,6 +706,7 @@ bool Request(Kind kind, [[maybe_unused]] std::uint32_t capture_id = 0
         vTaskDelete(nullptr);
     }, "session_probe", (kind == Kind::Voice || IsQuestion(kind) || kind == Kind::Gemini) ? 16384 : 12288, nullptr, 1, nullptr);
     if (created != pdPASS) {
+        CompanionSessionProbe::SetConnectionPhase(CompanionSessionProbe::ConnectionPhase::Idle);
         busy.store(false);
 #if CONFIG_COMPANION_FOLLOWUP
         conversation_active.store(false);
@@ -536,6 +723,91 @@ bool Request(Kind kind, [[maybe_unused]] std::uint32_t capture_id = 0
 }  // namespace
 
 namespace CompanionSessionProbe {
+void SetConnectionPhase(ConnectionPhase phase) { connection_phase.store(phase); }
+ConnectionPhase GetConnectionPhase() { return connection_phase.load(); }
+LastDiagnosticResult GetLastDiagnosticResult() {
+    std::lock_guard<std::mutex> lock(last_diagnostic_mutex);
+    return last_diagnostic;
+}
+std::uint32_t RetryRemainingMs(std::int64_t now_us) {
+    const auto deadline_us = retry_until_us.load();
+    return deadline_us > now_us ? static_cast<std::uint32_t>((deadline_us - now_us + 999) / 1000) : 0;
+}
+#if CONFIG_COMPANION_STANDALONE
+bool RequestCloudPrepare() {
+    const auto now = esp_timer_get_time();
+    if (!WifiManager::GetInstance().IsConnected() || !device_configured.load() ||
+        now < retry_until_us.load()) return false;
+#if CONFIG_COMPANION_MICROPHONE_PREP
+    if (calibration_guard.load()) return false;
+#endif
+#if CONFIG_COMPANION_GEMINI_QUESTION_PROBE
+    if (question_capture_guard.load()) return false;
+#endif
+    std::lock_guard<std::mutex> lock(cloud_prepare_mutex);
+    if (cloud_prepare_result.state == CloudPrepareState::Warming)
+        return !cloud_prepare_cancelled.load();
+    if (cloud_prepare_result.state == CloudPrepareState::Ready && companion_prepare::Fresh(cloud_ready_until_us, now))
+        return true;
+    if (now < cloud_retry_until_us) return false;
+    bool expected = false;
+    if (!busy.compare_exchange_strong(expected, true)) return false;
+    cloud_prepare_cancelled.store(false);
+    cloud_prepare_started_us = now;
+    cloud_ready_until_us = cloud_retry_until_us = 0;
+    const auto sequence = cloud_prepare_result.sequence + 1;
+    cloud_prepare_result = {};
+    cloud_prepare_result.sequence = sequence;
+    cloud_prepare_result.state = CloudPrepareState::Warming;
+    std::snprintf(cloud_prepare_result.reason, sizeof(cloud_prepare_result.reason), "warming");
+    SetConnectionPhase(ConnectionPhase::TimeSync);
+    const auto created = xTaskCreate([](void*) { RunCloudPreparation(); },
+        "cloud_prepare", 12288, nullptr, 1, nullptr);
+    if (created != pdPASS) {
+        SetConnectionPhase(ConnectionPhase::Idle);
+        busy.store(false);
+        cloud_prepare_result.state = CloudPrepareState::Failed;
+        ++cloud_prepare_result.sequence;
+        cloud_prepare_result.retry_ms = companion_prepare::kFailureCooldownMs;
+        cloud_retry_until_us = now + companion_prepare::kFailureCooldownMs * 1000LL;
+        std::snprintf(cloud_prepare_result.reason, sizeof(cloud_prepare_result.reason), "allocation_failed");
+        return false;
+    }
+    ESP_LOGI("CloudPrepare", "BEGIN deadline_ms=120000 http_ms=5000 poll_ms=2000 no_audio_upload=1 no_session=1");
+    return true;
+}
+
+void CancelCloudPrepare() {
+    std::lock_guard<std::mutex> lock(cloud_prepare_mutex);
+    cloud_prepare_cancelled.store(true);
+    cloud_ready_until_us = cloud_retry_until_us = 0;
+    if (cloud_prepare_result.state != CloudPrepareState::Idle) ++cloud_prepare_result.sequence;
+    cloud_prepare_result.state = CloudPrepareState::Idle;
+    cloud_prepare_result.retry_ms = 0;
+    std::snprintf(cloud_prepare_result.reason, sizeof(cloud_prepare_result.reason), "cancelled");
+    // Never release busy here: the owner may still be closing TLS or SNTP.
+}
+
+CloudPrepareResult GetCloudPrepareResult() {
+    const auto now = esp_timer_get_time();
+    std::lock_guard<std::mutex> lock(cloud_prepare_mutex);
+    auto result = cloud_prepare_result;
+    result.retry_ms = companion_prepare::RemainingMs(cloud_retry_until_us, now);
+    if (result.state == CloudPrepareState::Warming)
+        result.elapsed_ms = static_cast<std::uint32_t>(std::max<std::int64_t>(0, now - cloud_prepare_started_us) / 1000);
+    if (result.state == CloudPrepareState::Ready && !companion_prepare::Fresh(cloud_ready_until_us, now)) {
+        result.state = CloudPrepareState::Idle;
+        std::snprintf(result.reason, sizeof(result.reason), "readiness_expired");
+    }
+    return result;
+}
+
+bool CloudReady(std::int64_t now_us) {
+    if (!WifiManager::GetInstance().IsConnected()) return false;
+    std::lock_guard<std::mutex> lock(cloud_prepare_mutex);
+    return cloud_prepare_result.state == CloudPrepareState::Ready && companion_prepare::Fresh(cloud_ready_until_us, now_us);
+}
+#endif
 #if CONFIG_COMPANION_GEMINI_QUESTION_PROBE
 #if COMPANION_QUESTION_FIXTURE
 bool RequestQuestionFixture() { return WifiManager::GetInstance().IsConnected() && Request(Kind::Fixture); }
@@ -545,7 +817,10 @@ bool RequestQuestion(std::uint32_t capture_id) {
     if (!WifiManager::GetInstance().IsConnected()) { ESP_LOGW("CompanionQuestion", "REQUEST_REJECTED reason=wifi_required"); return false; }
     return Request(Kind::Question, capture_id);
 }
-void CancelQuestion() { question_cancelled.store(true); }
+void CancelQuestion() {
+    question_cancelled.store(true);
+    AudioService::GetInstance().CancelConnectionCue();
+}
 bool QuestionCancelled() { return question_cancelled.load(); }
 #if CONFIG_COMPANION_FOLLOWUP
 bool RequestConversation(std::uint32_t capture_id, ConversationOwner owner) {
@@ -617,13 +892,14 @@ bool RequestVoice() {
     return Request(Kind::Voice);
 }
 VoiceStage GetVoiceStage() { return voice_stage.load(); }
+void SetVoiceStage(VoiceStage stage) { voice_stage.store(stage); }
 void AcknowledgeVoice() { voice_stage.store(VoiceStage::Idle); }
 #endif
 void Initialize() {
     Credential credential;
     device_configured.store(LoadCredential(credential));
 #if CONFIG_COMPANION_CLOUD_WAKE
-    ESP_LOGI(kTag, "MODE manual-session-probe audio_upload=explicit_or_armed_wake boot_requests=0");
+    ESP_LOGI(kTag, "MODE manual-session-probe audio_upload=explicit_or_armed_wake boot_session_requests=0");
 #elif CONFIG_COMPANION_GEMINI_QUESTION_PROBE
     ESP_LOGI(kTag, "MODE manual-session-probe audio_upload=manual_question_only automatic_requests=0");
 #else
@@ -674,6 +950,10 @@ void PrintStatus() {
         static_cast<unsigned>(voice_stage.load()), conversation_turn.load());
 #endif
 #if CONFIG_COMPANION_STANDALONE
+    const auto preparation = GetCloudPrepareResult();
+    ESP_LOGI("CloudPrepare", "STATUS state=%u sequence=%lu http=%d reason=%s elapsed_ms=%lu retry_ms=%lu",
+        static_cast<unsigned>(preparation.state), static_cast<unsigned long>(preparation.sequence), preparation.http,
+        preparation.reason, static_cast<unsigned long>(preparation.elapsed_ms), static_cast<unsigned long>(preparation.retry_ms));
     LastConversation last;
     { std::lock_guard<std::mutex> lock(last_conversation_mutex); last = last_conversation; }
     ESP_LOGI("Standalone", "LAST_CONVERSATION valid=%d job=%u ok=%d http=%d reason=%s turns=%u quiet_discards=%u input_bytes=%s played_samples=%s close_ack=%d close_code=%u fixture=%d owner=%s",

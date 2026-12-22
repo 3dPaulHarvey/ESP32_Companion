@@ -5,7 +5,7 @@ namespace companion_standalone {
 class Policy {
 public:
     enum class Decision { Cloud, Paused, Offline, Unconfigured, Cooldown, RetryWindow };
-    static constexpr std::int64_t kControlLeaseUs = 10000000, kFailureCooldownUs = 30000000;
+    static constexpr std::int64_t kControlLeaseUs = 10000000, kFailureCooldownUs = 5000000;
     constexpr void Pause(std::int64_t now) { control_until_ = now + kControlLeaseUs; }
     constexpr bool Heartbeat(std::int64_t now) {
         if (!control_until_ || now >= control_until_) return false;

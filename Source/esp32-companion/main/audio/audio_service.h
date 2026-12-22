@@ -22,6 +22,8 @@
 #include "esp_audio_types.h"
 
 #include "audio_codec.h"
+#include "companion/diagnostic_feedback_policy.h"
+#include "companion/connection_cue_policy.h"
 #if CONFIG_COMPANION_HARDWARE_DIAGNOSTICS
 #include "local_pcm_capture.h"
 #endif
@@ -70,6 +72,10 @@ struct AudioCuePacket {
 
 struct AudioTask {
     std::vector<int16_t> pcm;
+    bool error_tone = false;
+    // Stable flash-resident private phrase; never copy the full clip into SRAM.
+    const int16_t* connection_cue_pcm = nullptr;
+    size_t connection_cue_samples = 0;
 #if CONFIG_COMPANION_GEMINI_VOICE_PROBE
     bool diagnostic_pcm = false;
     bool diagnostic_silence = false;
@@ -91,6 +97,14 @@ public:
     void Initialize(AudioCodec* codec);
     void Start();
     bool IsIdle();
+    // Best-effort, nonblocking admission. Never preempts or queues behind
+    // capture, a cue, or speech. The existing output task owns all PCM writes.
+    bool TryPlayErrorTone(companion_feedback::ErrorTone tone);
+    bool IsErrorToneBusy() const;
+    void PrepareConnectionCue(uint32_t capture_id);
+    bool TryPlayConnectionCue(uint32_t capture_id, const int16_t* pcm, size_t samples, bool require_capture = true);
+    void CancelConnectionCue();
+    bool IsConnectionCueBusy() const;
     bool IsWakeWordRunning() const { return xEventGroupGetBits(event_group_) & AS_EVENT_WAKE_WORD_RUNNING; }
     bool IsAfeWakeWord() const { return wake_word_ != nullptr; }
     void EnableWakeWordDetection(bool enable);
@@ -147,6 +161,12 @@ private:
     std::deque<std::unique_ptr<AudioTask>> audio_playback_queue_;
     bool output_in_progress_ = false;
     bool decode_in_progress_ = false;
+    std::atomic<bool> error_tone_active_{false};
+    std::atomic<int64_t> error_tone_quiet_until_us_{0};
+    int64_t next_error_tone_us_ = 0;  // audio_queue_mutex_
+    uint32_t connection_cue_request_ = 0; // audio_queue_mutex_; consumed or cancelled once.
+    std::atomic<bool> connection_cue_active_{false}, connection_cue_cancelled_{true};
+    std::atomic<int64_t> connection_cue_quiet_until_us_{0};
 #if CONFIG_COMPANION_GEMINI_VOICE_PROBE
     bool diagnostic_playback_ = false;
     bool diagnostic_error_ = false;
@@ -187,6 +207,7 @@ private:
     bool ReadAudioData(std::vector<int16_t>& data, int samples);
     bool PushPacketToDecodeQueue(std::unique_ptr<AudioCuePacket> packet);
     void SetDecodeSampleRate(int sample_rate);
+    bool StopConnectionCueForReply();
 };
 
 #endif

@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory=$true)][string]$Profile,
     [string]$TextFile,
     [string]$Output,
+    [ValidateSet('raw', 'guard', 'guard_dsp', 'demon_tone')][string]$Effects,
     [switch]$Play
 )
 $ErrorActionPreference = 'Stop'
@@ -30,6 +31,7 @@ if ($Action -eq 'download') { $previewArgs += '--download-model' }
 if ($Action -eq 'render') {
     if (-not $TextFile -or -not $Output) { throw 'Render requires -TextFile and -Output.' }
     $previewArgs += @('--text-file', $TextFile, '--output', $Output)
+    if ($Effects) { $previewArgs += @('--effects', $Effects) }
     if ($Play) { $previewArgs += '--play' }
 }
 & $voicePython @previewArgs

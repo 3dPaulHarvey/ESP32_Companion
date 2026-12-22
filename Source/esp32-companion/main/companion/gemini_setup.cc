@@ -1,11 +1,12 @@
 #include "gemini_setup.h"
 #include "gemini_setup_policy.h"
+#include "response_recovery_policy.h"
+#include "session_probe.h"
 #if CONFIG_COMPANION_GEMINI_VOICE_PROBE
 #include "gemini_voice.h"
 #endif
 #if CONFIG_COMPANION_GEMINI_QUESTION_PROBE
 #include "question_audio.h"
-#include "session_probe.h"
 #endif
 
 #include <algorithm>
@@ -98,12 +99,14 @@ CompanionGeminiSetup::Result VerifyConnection(std::string_view temporary, compan
         result.reason = "websocket_config_failed"; return result;
     }
     ESP_LOGI(kTag, "CONNECT_BEGIN no_question=%d no_audio_upload=%d", reply ? 0 : 1, input ? 0 : 1);
+    CompanionSessionProbe::SetConnectionPhase(CompanionSessionProbe::ConnectionPhase::Transport);
     const int connected = esp_transport_connect(transport.ws, host, 443, kTransportTimeoutMs);
     result.upgrade_http = esp_transport_ws_get_upgrade_request_status(transport.ws);
     // The transport reports redirect statuses as positive connect results.
     // Accept only a verified 101; never follow its redirection URI.
     if (connected != 0 || result.upgrade_http != 101) { result.reason = "websocket_upgrade_failed"; return result; }
     ESP_LOGI(kTag, "UPGRADE_VERIFIED http=101");
+    CompanionSessionProbe::SetConnectionPhase(CompanionSessionProbe::ConnectionPhase::Setup);
     char setup[] = "{\"setup\":{\"model\":\"models/gemini-3.8-live\"}}";
     if (Send(transport.ws, 1, setup, sizeof(setup) - 1, 3000) != sizeof(setup) - 1) {
         result.reason = "setup_send_failed"; return result;
@@ -113,7 +116,10 @@ CompanionGeminiSetup::Result VerifyConnection(std::string_view temporary, compan
     std::size_t post_close_bytes = 0;
     std::size_t response_bytes = 0;
     unsigned response_messages = 0;
-    auto deadline_us = esp_timer_get_time() + 20000000;
+    auto deadline_us = esp_timer_get_time() + companion_response::kSetupTimeoutUs;
+#if CONFIG_COMPANION_GEMINI_VOICE_PROBE
+    companion_response::Watchdog response(endpoint == companion_session::Endpoint::Gemini);
+#endif
 #if CONFIG_COMPANION_GEMINI_QUESTION_PROBE
     PrivateBuffer upload(input ? companion_question::kFrameCapacity : 1);
     if (!upload.data) { result.reason = "allocation_failed"; return result; }
@@ -124,10 +130,18 @@ CompanionGeminiSetup::Result VerifyConnection(std::string_view temporary, compan
         char payload[] = {0x03, static_cast<char>(0xe8)};
         if (Send(transport.ws, 8, payload, sizeof(payload), 1000) != sizeof(payload)) return false;
         result.close_sent = true;
-        deadline_us = esp_timer_get_time() + (reply ? 5000000 : 2000000);
+        deadline_us = esp_timer_get_time() + (reply ? 3000000 : 2000000);
         return true;
     };
     while (esp_timer_get_time() < deadline_us) {
+#if CONFIG_COMPANION_GEMINI_VOICE_PROBE
+        if (reply && result.prompt_sent && !result.close_sent) {
+            const auto now = esp_timer_get_time();
+            response.Observe(now, reply->state.bytes, reply->state.generation_complete, reply->state.turn_complete);
+            const auto failure = response.Check(now);
+            if (failure != companion_response::Failure::None) { result.reason = companion_response::Reason(failure); return result; }
+        }
+#endif
         int timeout_ms = static_cast<int>(std::min<int64_t>(1000, (deadline_us - esp_timer_get_time()) / 1000));
 #if CONFIG_COMPANION_GEMINI_QUESTION_PROBE
         if (input && CompanionSessionProbe::QuestionCancelled()) { result.reason = "cancelled"; return result; }
@@ -150,8 +164,11 @@ CompanionGeminiSetup::Result VerifyConnection(std::string_view temporary, compan
                 input->Clear();
                 if (sent != sizeof(end) - 1) { result.reason = "audio_end_failed"; return result; }
                 result.input_ended = true; result.prompt_sent = true;
+                CompanionSessionProbe::SetVoiceStage(CompanionSessionProbe::VoiceStage::Thinking);
                 ESP_LOGI("CompanionQuestion", "AUDIO_SENT bytes=%u chunks=%u stream_ended=1 input_cleared=1", result.input_bytes, result.input_chunks);
-                deadline_us = esp_timer_get_time() + 30000000;
+                response.Start(esp_timer_get_time());
+                deadline_us = esp_timer_get_time() + companion_response::kGenerationTimeoutUs +
+                    static_cast<std::int64_t>(reply->capacity()) * 1000000 / 48000 + companion_response::kCompletionGraceUs;
                 if (reply->state.turn_complete) {
                     if (!close_normal()) { result.reason = "close_send_failed"; return result; }
                 }
@@ -226,10 +243,18 @@ CompanionGeminiSetup::Result VerifyConnection(std::string_view temporary, compan
                     result.reason = "unexpected_setup_response"; return result;
                 }
                 result.setup_ack = true;
+                CompanionSessionProbe::SetConnectionPhase(CompanionSessionProbe::ConnectionPhase::Ready);
                 result.ack_bytes = frames.message_size();
                 ESP_LOGI(kTag, "SETUP_ACK received=1 bytes=%u", result.ack_bytes);
                 frames.ResetMessage();
 #if CONFIG_COMPANION_GEMINI_VOICE_PROBE
+                if (endpoint == companion_session::Endpoint::VoiceBridge) {
+                    char status[sizeof(companion_voice::kBridgeStatusRequest)];
+                    std::memcpy(status, companion_voice::kBridgeStatusRequest, sizeof(status));
+                    if (Send(transport.ws, 1, status, sizeof(status) - 1, 1000) != sizeof(status) - 1) {
+                        result.reason = "bridge_status_send_failed"; return result;
+                    }
+                }
                 if (reply) {
 #if CONFIG_COMPANION_GEMINI_QUESTION_PROBE
                     if (input) {
@@ -244,15 +269,27 @@ CompanionGeminiSetup::Result VerifyConnection(std::string_view temporary, compan
                         result.reason = "prompt_send_failed"; return result;
                     }
                     result.prompt_sent = true;
+                    CompanionSessionProbe::SetVoiceStage(CompanionSessionProbe::VoiceStage::Thinking);
                     ESP_LOGI("CompanionVoice", "PROMPT_SENT fixed_greeting=1 no_audio_upload=1");
-                    deadline_us = esp_timer_get_time() + 30000000;
+                    response.Start(esp_timer_get_time());
+                    deadline_us = esp_timer_get_time() + companion_response::kGenerationTimeoutUs +
+                        static_cast<std::int64_t>(reply->capacity()) * 1000000 / 48000 + companion_response::kCompletionGraceUs;
                     continue;
                 }
 #endif
             } else {
 #if CONFIG_COMPANION_GEMINI_VOICE_PROBE
+                const bool awaiting_first_audio = reply && !reply->state.bytes;
                 if (!reply || !reply->Consume(std::string_view(message.data, frames.message_size()), input != nullptr)) {
                     result.reason = reply ? reply->reason : "unexpected_setup_response"; return result;
+                }
+                if (result.prompt_sent && awaiting_first_audio) {
+                    if (reply->state.bytes)
+                        CompanionSessionProbe::SetVoiceStage(CompanionSessionProbe::VoiceStage::Thinking);
+                    else if (reply->state.bridge_status == companion_voice::BridgeStatus::Queued)
+                        CompanionSessionProbe::SetVoiceStage(CompanionSessionProbe::VoiceStage::Queued);
+                    else if (reply->state.bridge_status == companion_voice::BridgeStatus::Synthesizing)
+                        CompanionSessionProbe::SetVoiceStage(CompanionSessionProbe::VoiceStage::Synthesizing);
                 }
                 frames.ResetMessage();
                 if (!reply->state.turn_complete) continue;

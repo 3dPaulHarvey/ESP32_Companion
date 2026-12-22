@@ -7,7 +7,7 @@ from microphone_calibration_robot import TrialCancelled, CheckFailure
 from robot_conversation_client import ConversationDevice, conversation_metadata, RESULT
 from robot_wake_client import TRIGGER, wake_metadata
 
-FEATURE = r"Standalone: FEATURE version=1 boot_wifi=1 auto_wake=1 max_turns=2 pc_heartbeat=0 control_lease_ms=10000 failure_cooldown_ms=30000"
+FEATURE = r"Standalone: FEATURE version=1 boot_wifi=1 auto_wake=1 max_turns=2 pc_heartbeat=0 control_lease_ms=10000 failure_cooldown_ms=5000"
 STATUS = r"Standalone: STATUS paused=([01]) wifi_wanted=([01]) cooldown_ms=(\d+) admission_open=([01])"
 AUTO_TRIGGER = TRIGGER.replace("CloudWake:", "Standalone:")
 

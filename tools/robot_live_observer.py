@@ -51,11 +51,15 @@ REASONS = frozenset("""
     unavailable barge_capture_failed barge_capture_timeout
     reference_discontinuity monitor_timeout
     early_response_limit
+    synthesis_queue_timeout synthesis_timeout empty_output_transcription
+    response_stalled synthesis_busy synthesis_failed
+    first_audio_timeout generation_timeout completion_timeout invalid_response_state
+    invalid_bridge_message bridge_status_send_failed
 """.split())
 ENUMS = {
     "reason": REASONS,
     "status": REASONS | {"listening", "recording", "connecting", "speaking", "warm", "idle", "timeout", "stopped", "fatal", "invalid"},
-    "state": frozenset({"READY", "ASK", "ASK_NOW", "LISTENING", "CONNECTING", "SPEAKING", "WARM", "IDLE", "WIFI", "WAIT", "SETUP"}),
+    "state": frozenset({"READY", "ASK", "ASK_NOW", "LISTENING", "CONNECTING", "THINKING", "QUEUED", "VOICE", "SPEAKING", "WARM", "IDLE", "WIFI", "WAIT", "SETUP"}),
     "mode": frozenset({"standalone", "live", "autonomous", "desktop"}),
     "owner": frozenset({"standalone", "live", "autonomous", "desktop"}),
     "source": frozenset({"wake", "voice", "followup", "warm_wake", "standalone"}),
@@ -65,6 +69,7 @@ SCHEMAS = {
     "OWNER": "job mode owner heartbeat_required",
     "FEATURE": "version enabled auto_wake boot_requests stream_input stream_output max_turns quiet_ms silence_ms max_capture_ms idle_ms session_ms pcm_shift wake_shift input_rate output_rate sample_rate",
     "LIVE_FEATURE": "version connection_during_capture warm_wake automatic_replay",
+    "RESPONSE_POLICY": "first_audio_ms stall_ms generation_ms setup_ms completion_grace_ms",
     "LIVE_STATUS": "active pending_capture stage turn",
     "LIVE_FIXTURE_BEGIN": "reused microphone",
     "STATUS": "active busy ready warm turn job turns completed_turns wake_armed remaining_ms idle_ms configured wifi paused cooldown_ms admission_open",

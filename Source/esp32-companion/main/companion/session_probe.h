@@ -3,10 +3,38 @@
 #include <cstdint>
 
 namespace CompanionSessionProbe {
+enum class ConnectionPhase { Idle, TimeSync, Session, Transport, Setup, Ready, CloudWarmup };
+void SetConnectionPhase(ConnectionPhase phase);
+ConnectionPhase GetConnectionPhase();
+struct LastDiagnosticResult {
+    std::uint32_t sequence = 0;
+    bool ok = false;
+    int http = 0;
+    char reason[48]{};
+    char cleanup_reason[48] = "none";
+};
+LastDiagnosticResult GetLastDiagnosticResult();
+std::uint32_t RetryRemainingMs(std::int64_t now_us);
 void Initialize();
 bool HandleSerialByte(char byte, std::int64_t now_us);
 void Poll(std::int64_t now_us);
 void PrintStatus();
+#if CONFIG_COMPANION_STANDALONE
+enum class CloudPrepareState { Idle, Warming, Ready, Failed };
+struct CloudPrepareResult {
+    CloudPrepareState state = CloudPrepareState::Idle;
+    std::uint32_t sequence = 0;
+    int http = 0;
+    std::uint32_t elapsed_ms = 0, retry_ms = 0;
+    char reason[48] = "idle";
+};
+// These requests never capture audio or mint a conversation credential. The
+// existing TLS/session owner is held until a preparation task has cleaned up.
+bool RequestCloudPrepare();
+void CancelCloudPrepare();
+CloudPrepareResult GetCloudPrepareResult();
+bool CloudReady(std::int64_t now_us);
+#endif
 #if CONFIG_COMPANION_MICROPHONE_PREP
 bool IsBusy();
 bool IsConfigured();
@@ -14,9 +42,10 @@ bool AdmissionOpen(std::int64_t now_us);
 void SetCalibrationGuard(bool active);
 #endif
 #if CONFIG_COMPANION_GEMINI_VOICE_PROBE
-enum class VoiceStage { Idle, Connecting, Speaking, FollowupRequested, FollowupListening, LiveListening, WarmIdle, Finished };
+enum class VoiceStage { Idle, Connecting, Thinking, Queued, Synthesizing, Speaking, FollowupRequested, FollowupListening, LiveListening, WarmIdle, Finished };
 bool RequestVoice();
 VoiceStage GetVoiceStage();
+void SetVoiceStage(VoiceStage stage);
 void AcknowledgeVoice();
 #endif
 #if CONFIG_COMPANION_GEMINI_QUESTION_PROBE

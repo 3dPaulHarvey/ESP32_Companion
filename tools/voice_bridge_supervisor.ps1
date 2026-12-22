@@ -23,6 +23,7 @@ $voicePython = Join-Path $env:LOCALAPPDATA 'ESP32_Companion\voice-preview\.venv\
 $tunnelExe = Join-Path $runtime 'cloudflared-2026.12.0.exe'
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 . (Join-Path $PSScriptRoot 'voice_bridge_policy.ps1')
+. (Join-Path $PSScriptRoot 'voice_tunnel_config.ps1')
 
 function Read-Json([string]$Path) {
     if (Test-Path -LiteralPath $Path) { return Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json }
@@ -36,6 +37,8 @@ function Save-Json([string]$Path, $Value) {
 }
 function Validate-Configuration([string]$ProfilePath, [string]$PersonalityPath, [int]$ListenPort) {
     if ($ListenPort -lt 1024 -or $ListenPort -gt 65535) { throw 'Use an unprivileged TCP port.' }
+    $tunnelConfiguration = Get-VoiceTunnelConfiguration $projectRoot
+    if ($tunnelConfiguration.mode -eq 'vpc' -and $ListenPort -ne 8789) { throw 'The VPC service is pinned to loopback port 8789.' }
     if ([string]::IsNullOrWhiteSpace($ProfilePath) -or [string]::IsNullOrWhiteSpace($PersonalityPath)) { throw 'Supply both Profile and Personality paths.' }
     $resolvedProfile = (Resolve-Path -LiteralPath $ProfilePath).Path
     $resolvedPersonality = (Resolve-Path -LiteralPath $PersonalityPath).Path
@@ -54,9 +57,10 @@ function Managed-Process($IdValue, $StartValue, [string]$ExpectedPath) {
     return $null
 }
 function Inspect-Pair([int]$ListenPort) {
+    $tunnelConfiguration = Get-VoiceTunnelConfiguration $projectRoot
     $state = Read-Json $statePath
     if (-not $state -or $state.port -ne $ListenPort) {
-        return @{healthy=$false; processes_running=$false; state=$null}
+        return @{healthy=$false; processes_running=$false; state=$null; tunnel_mode=$tunnelConfiguration.mode}
     }
     $service = Managed-Process $state.service_pid $state.service_started $voicePython
     $tunnel = Managed-Process $state.tunnel_pid $state.tunnel_started $tunnelExe
@@ -64,15 +68,20 @@ function Inspect-Pair([int]$ListenPort) {
     if ($service) {
         try { $health = Invoke-RestMethod -Uri "http://127.0.0.1:$ListenPort/health" -TimeoutSec 3 } catch { }
     }
-    $validOrigin = $state.origin -match '^https://[a-z0-9-]+\.trycloudflare\.com$'
-    return @{healthy=[bool]($service -and $tunnel -and $validOrigin -and $health -and $health.ready); processes_running=[bool]($service -and $tunnel); state=$state}
+    $validOrigin = Test-VoiceTunnelState $state $tunnelConfiguration
+    $connectorReady = $tunnel -and $validOrigin -and (Test-VoiceTunnelReady $tunnelConfiguration -MetricsPort (Get-VoiceTunnelMetricsPort $state))
+    $idle = $health -and ($health.active_sessions -is [int] -or $health.active_sessions -is [long]) -and $health.active_sessions -eq 0
+    return @{healthy=[bool]($service -and $tunnel -and $validOrigin -and $connectorReady -and $health -and $health.ready); idle=[bool]$idle; processes_running=[bool]($service -and $tunnel); state=$state; tunnel_mode=$tunnelConfiguration.mode}
 }
 function Record-Activation($State, [string]$PersonalityPath) {
-    Save-Json $activationPath @{origin=$State.origin; personality_sha256=(Get-FileHash -Algorithm SHA256 -LiteralPath $PersonalityPath).Hash; activated_utc=(Get-Date).ToUniversalTime().ToString('o')}
+    $mode = if ($State.tunnel_mode) { $State.tunnel_mode } else { 'quick' }
+    Save-Json $activationPath @{origin=$State.origin; tunnel_mode=$mode; personality_sha256=(Get-FileHash -Algorithm SHA256 -LiteralPath $PersonalityPath).Hash; activated_utc=(Get-Date).ToUniversalTime().ToString('o')}
 }
 function Activation-Matches($State, [string]$PersonalityPath) {
     $receipt = Read-Json $activationPath
-    return [bool]($receipt -and $receipt.origin -eq $State.origin -and $receipt.personality_sha256 -eq (Get-FileHash -Algorithm SHA256 -LiteralPath $PersonalityPath).Hash)
+    $stateMode = if ($State.tunnel_mode) { $State.tunnel_mode } else { 'quick' }
+    $receiptMode = if ($receipt.tunnel_mode) { $receipt.tunnel_mode } else { 'quick' }
+    return [bool]($receipt -and $receiptMode -ceq $stateMode -and $receipt.origin -eq $State.origin -and $receipt.personality_sha256 -eq (Get-FileHash -Algorithm SHA256 -LiteralPath $PersonalityPath).Hash)
 }
 function Supervisor-Event([string]$Message) {
     $entry = (Get-Date).ToUniversalTime().ToString('o') + ' ' + $Message
@@ -82,18 +91,39 @@ function Supervisor-Event([string]$Message) {
 function Publish-State([string]$Status, [string]$Origin = '') {
     Save-Json $supervisorState @{status=$Status; updated_utc=(Get-Date).ToUniversalTime().ToString('o'); supervisor_pid=$PID; origin=$Origin}
 }
+function Test-PauseRequiresStop {
+    # A staged connector change pauses activation, but both connectors and the
+    # GPU service must survive until explicit activation. A normal manual stop
+    # still wins over an in-flight supervisor repair.
+    if (-not (Test-Path -LiteralPath $pausePath)) { return $false }
+    return (Get-Content -LiteralPath $pausePath -Raw) -cne 'Manual tunnel changeover'
+}
 function Invoke-Bridge([string]$Operation, $Configuration) {
     $arguments = @('-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', $wrapper, '-Action', $Operation, '-SupervisorAction')
     if ($Operation -eq 'start') { $arguments += @('-Profile', $Configuration.profile, '-Port', [string]$Configuration.port) }
     if ($Operation -eq 'activate') { $arguments += @('-Personality', $Configuration.personality) }
-    $priorPreference = $ErrorActionPreference
+    $operationId = [guid]::NewGuid().ToString('N')
+    $stdoutPath = Join-Path $runtime ('operation-' + $operationId + '.stdout.log')
+    $stderrPath = Join-Path $runtime ('operation-' + $operationId + '.stderr.log')
+    $operationProcess = $null
     try {
-        # Child PowerShell provides a real process exit code. Do not rely on a
-        # script invocation's possibly stale LASTEXITCODE or log its output.
-        $ErrorActionPreference = 'Continue'
-        $operationOutput = & $shellExe @arguments 2>&1
-        $operationExit = $LASTEXITCODE
-    } finally { $ErrorActionPreference = $priorPreference }
+        # A captured native pipeline can wait for inherited pipe handles held
+        # by the resident Python/tunnel children after the wrapper has exited.
+        # Start-Process -Wait also waits for descendants. Wait for only this
+        # wrapper PID; the timed overload does not await redirected-output EOF.
+        $quotedArguments = ($arguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
+        $operationProcess = Start-Process -FilePath $shellExe -ArgumentList $quotedArguments -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
+        # Pin the process handle before a short-lived wrapper can disappear;
+        # Windows PowerShell otherwise may return an empty ExitCode.
+        $null = $operationProcess.Handle
+        while (-not $operationProcess.WaitForExit(1000)) { }
+        $operationExit = $operationProcess.ExitCode
+    } finally {
+        if ($operationProcess) { $operationProcess.Dispose() }
+        # Native CLI errors can include private configuration. Never copy them
+        # to supervisor events; discard these per-operation local files.
+        Remove-Item -LiteralPath $stdoutPath,$stderrPath -Force -ErrorAction SilentlyContinue
+    }
     if ($operationExit -ne 0) { throw "Bridge operation failed: $Operation (exit $operationExit)." }
 }
 function Existing-Task {
@@ -169,13 +199,14 @@ try {
         try {
             $pair = Inspect-Pair $configuration.port
             if ($pair.healthy -and (Activation-Matches $pair.state $configuration.personality)) {
+                if ($pair.state.fallback_tunnel -and $pair.idle) { Invoke-Bridge 'cleanup-tunnel' $configuration }
                 if ($lastStatus -ne 'healthy') { Publish-State 'healthy' $pair.state.origin; Supervisor-Event 'healthy_pair_adopted'; $lastStatus = 'healthy' }
                 $healthFailures = 0
                 $retrySeconds = 5
                 Start-Sleep -Seconds 5
                 continue
             }
-            $cooldown = Get-VoiceBridgeCooldownUntil (Read-Json $startFailurePath) (Get-Date).ToUniversalTime()
+            $cooldown = if ($pair.tunnel_mode -eq 'quick') { Get-VoiceBridgeCooldownUntil (Read-Json $startFailurePath) (Get-Date).ToUniversalTime() } else { [datetime]::MinValue }
             if ($cooldown -gt (Get-Date).ToUniversalTime()) {
                 if ($lastStatus -ne 'cooldown') { Publish-State 'cooldown'; Supervisor-Event 'tunnel_provisioning_429 five_minute_local_cooldown'; $lastStatus='cooldown' }
                 Start-Sleep -Seconds 5
@@ -194,7 +225,7 @@ try {
                 if (Test-Path -LiteralPath $pausePath) { continue }
                 Invoke-Bridge 'start' $configuration
                 if (Test-Path -LiteralPath $pausePath) {
-                    Invoke-Bridge 'stop' $configuration
+                    if (Test-PauseRequiresStop) { Invoke-Bridge 'stop' $configuration }
                     continue
                 }
                 $pair = Inspect-Pair $configuration.port
@@ -208,7 +239,7 @@ try {
             $nextAttempt = [datetime]::MinValue
         } catch {
             if (Test-Path -LiteralPath $pausePath) {
-                Invoke-Bridge 'stop' $configuration
+                if (Test-PauseRequiresStop) { Invoke-Bridge 'stop' $configuration }
                 continue
             }
             # Do not copy native CLI errors, which can include credentials.

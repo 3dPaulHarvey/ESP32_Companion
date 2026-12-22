@@ -1,6 +1,541 @@
 # Test log
 
+## 2026-12-14 - Windows voice controls and startup removal
+
+Removed the six loose voice launchers and uninstalled the **ESP32 Companion
+Voice Bridge** sign-in task. Verified zero matching scheduled tasks and no
+running local supervisor, voice bridge or tunnel. The local rollback files
+remain available. No firmware or cloud configuration was changed.
+
+Installed the five [voice scripts](MODAL_RUNBOOK.md#windows-scripts) and
+their guide in **Desktop → ESP32 Voice Server**. Two live Check Status runs
+showed one A10 container and then zero. Robot access stayed enabled and
+the warm controller stayed stopped. These checks made no voice requests.
+
+All 78 Modal tests passed in the project's voice virtual environment. The
+Windows launcher test exercised 14 invocations against a stub in a temporary
+project and Desktop, including cancellation and failure exit codes. The
+state-changing controls were tested offline only.
+
+## 2026-12-11 - On-demand cloud startup and phone Wi-Fi setup
+
+Deployed Cloudflare version `a68bdd06-1d2b-4f95-840c-7fd413824cb4`
+with authenticated, coalesced `/device/prepare`. All 58 Worker tests passed.
+An unauthenticated request returned 401 without preparing the GPU. A sleeping
+authorized service returned warming responses followed by ready in 8.984 seconds.
+The following whole-route synthetic reply/interruption/recovery run passed:
+first PCM 1.063 / 1.281 / 0.391 seconds, interruption acknowledgement 0.110 seconds,
+and consumed-ticket replay rejected with 401. This used no live microphone.
+
+Built and flashed the verified COM26 development board, preserving NVS.
+Final application size 2,070,352 bytes; SHA256
+`80b8a9a7e446dd227d7493072aaee7224b9cd193605745696d018a23d78aa00c`.
+All 401 compiled policy assertions and secure-image/recovery checks passed.
+Boot preparation on the actual ESP32 returned ready in 11.197 seconds,
+with `no_audio_upload=1 no_session=1`, then displayed READY and reported
+connected Wi-Fi, idle audio and wake armed. Readiness expiry caused no new
+request. ASK NOW duration, voice/effects and volume remain unchanged.
+
+The temporary phone hotspot started on the device with WPA2 protection,
+question capture off and no credential logging. Actual phone submission and
+visible/audible acceptance are separate hands-on checks; the user deferred
+phone connection testing. The five-minute timeout exposed an ESP-IDF 5.5.2
+handler-removal race: teardown queues callback removal, so starting the other
+netif in the same event callback overwrote handlers still marked unregistered
+and prevented DHCP. Both transitions now queue their startup only after
+teardown's cleanup events.
+
+On the final image, two protected-hotspot open/close round trips both passed.
+Its boot cloud preparation returned ready in 6.931 seconds without session
+credentials or microphone upload.
+Saved Wi-Fi and idle wake readiness returned in 3.805 and 3.821 seconds; the
+handler-overwrite warning did not recur, and no conversation admission occurred.
+Evidence: `logs/field-wifi-roundtrip-private.log` and
+`private/field-deployment/wifi-roundtrip.json`.
+
+A deliberate Wi-Fi drop during preparation cancelled it in 3.334 seconds.
+Saved Wi-Fi and wake readiness recovered, a fresh explicit preparation reached
+ready in 11.124 seconds, and a fixed cloud greeting completed with HTTP 200,
+verified playback, close acknowledgement and zero clipped samples. No live
+microphone was uploaded.
+
+Modal metadata confirmed zero allocated A10 containers after idle, with proxy
+access enabled and the warm controller stopped. Windows bridge/tunnel processes
+were absent and the local supervisor remained manually paused. The new OnDemand
+operator action completed without a GPU request. Its management/proxy/warm test
+set passed 62 tests, including nine new OnDemand regressions.
+
+Evidence: `logs/field-final-{build,flash}.log`, `logs/field-final-preflash.json`,
+`logs/field-first-start-{private,summary}.log`,
+`logs/field-wifi-open-{private,summary}.log`, and private field-deployment cloud
+preparation/route/recovery reports. The pre-change application and build metadata are
+retained under `private/field-deployment/before-field/`.
+
+## 2026-12-11: Modal CPU snapshots and deployment-preserving Close
+
+Profiled original A10 loading at 51.495 seconds: about 31.7 seconds in PyTorch/TTS
+imports and 13.9 seconds in CPU model construction/checkpoint loading. Original
+cold HTTP readiness samples were 52.999, 40.880 and 47.389 seconds. The first
+report's later counter-settling guard failed; its completed readiness sample is
+retained, not mislabeled an inference failure.
+
+Imports-only snapshots restored in 21.696/18.358 seconds. Preloading the pinned
+public model on CPU further reduced candidate restores to 11.185/6.925 seconds.
+Deployed the CPU-model path at the existing A10 URL: first capture 53.439 seconds,
+then confirmed restores at 10.386/17.904 seconds. CUDA, private reference
+conditioning, queues and sessions are initialized after restore; full checkpoint
+hash validation remains. GPU memory snapshots are not enabled. The original
+startup path remains available via `ESP32_MODAL_FAST_START=0` during deployment.
+
+The post-change production route passed three sessions/nine turns, including
+interruption, recovery and HTTP 401 ticket replay rejection. Median first PCM
+was 0.422 seconds; Gemini variability prevents attributing this to faster warm
+inference. No ten-robot load claim is made. Details and evidence are in
+[Modal startup measurements](MODAL_STARTUP.md).
+
+An identical redeploy after hard App Stop created a new App ID and a new
+52.512-second snapshot capture. Preserving Close 01 passed scoped proxy
+revocation/edge rejection and zero-target-container checks in 37.313 seconds.
+Closed robot admission returned HTTP 503 in 0.823 seconds. Close 02 could not
+confirm edge blocking and safely used hard Stop, ending at zero containers in
+70.850 seconds. Its CLI commands succeeded and later metadata confirmed
+revocation, but the failed edge check's cause is unknown. Added bounded retries
+and specific failure labels without weakening the hard-Stop fallback.
+Closes 03/04/05 then preserved the deployment with blocked access and zero target
+containers in 53.545/57.780/41.886 seconds; their initial and post-drain edge
+checks succeeded on first attempts.
+
+Desktop Open readiness/whole-helper times were 46.922/71.799, 50.984/79.837,
+44.547/66.421 and 10.187/32.914 seconds. The first three were snapshot captures,
+including a new App ID after the fallback and a second worker variant for that
+app. System logs explicitly confirm Open 04 restored a snapshot. It retained
+the A10 App ID and redeployed only the CPU warm controller. Preserving an app
+retains snapshot eligibility but does not guarantee a cache hit. The 70% direct
+HTTP readiness improvement is not a whole-desktop-button improvement claim.
+
+Selected suites passed: 33 desktop lifecycle, 13 proxy access, 8 warm-control,
+10 CPU-preload, 4 Modal runtime and 20 pipeline tests. Final Close 05 used no
+fallback, retained the A10 App ID and verified zero containers. The actual
+PowerShell Status wrapper reported CLOSED, blocked proxy and stopped controller
+without waking a GPU. The subsequent device-session request returned HTTP 503
+in 0.697 seconds; workspace-wide container inventory remained empty afterward.
+Left cloud voice closed with deployment retained; local PC voice/tunnel remain
+stopped and the local supervisor manually paused.
+
+At 01:43 Pacific December 11, month-to-date workspace usage was approximately
+$2.07 metered, $0 billed and $0 Volume charges. This provisional total covers all
+workspace trials, not startup optimization alone. Evidence:
+`private/modal/startup-*-20261211-*`,
+`private/modal/snapshot-preserving-close-20261211-01.json` through `-05.json`,
+`private/modal/snapshot-closed-device-admission-20261211-01.json` and `-02.json`,
+`private/modal/snapshot-preserving-open-20261211-01.json` through `-04.json`
+and selected system logs for attempts 01, 03 and 04 (03 also contains the Open 02 capture),
+`private/modal/billing-startup-optimization-20261211-final.json`, plus
+`private/characters/azmo/modal-a10-cpu-snapshot-route-20261211-01/`.
+
+## 2026-12-11: Modal desktop Open and Close controls
+
+This records the initial hard-Stop implementation; the later snapshot-preserving
+behavior and checks are recorded above.
+
+Created `Modal Voice Open.cmd` and `Modal Voice Close.cmd` on the Windows
+Desktop. Open restores stopped A10/controller deployments, starts or reuses a
+bounded 15-minute cloud warm window, and waits for authenticated model readiness.
+Close stops the controller before the A10 deployment and verifies shutdown;
+Status works while closed without waking a GPU. Cloudflare routing and PC
+voice processes are unchanged.
+
+Live verification: closed both deployments, reopened from the cached image to
+READY, repeated Open without redeployment or extending the warm window, then
+closed again. The active-container close exposed Modal CLI's `stopping...`
+status spelling; corrected the shutdown polling and added a regression test.
+All eight desktop-control tests pass. Final Close and Status confirmed both
+target apps stopped, and the account container inventory was empty. Left the
+cloud voice closed to conserve credits; Desktop Open restores it.
+
+## 2026-12-11: Modal A10 voice with PC hosting stopped
+
+Configured Modal's monthly gross usage limit to $30 with default $0 net spend
+allowance. No persistent Volumes were created. Both A10 and L40S completed
+bounded model benchmarks (856.447/856.325 seconds, 54 measured rows each), two
+native cancellation checks and a two-request serial queue check. All measured
+PCM clipping counts were zero. The A10 allocation reported NVIDIA A10G; its
+separate bridge probe reported NVIDIA A10. Matched local model first PCM was
+about 0.210-0.217 seconds, A10G 0.176-0.179 and L40S 0.166-0.167. Full route
+tests used three sessions per backend and verified reply, interruption,
+recovery and HTTP 401 consumed-ticket rejection. See
+[measurements and limits](MODAL_TRIAL_RESULTS.md).
+
+Selected A10 for lower cost and activated the production Worker route. Stopped
+the Windows voice process and tunnel and left its supervisor persistently
+paused. A fresh production-path session then passed all three turns with first
+PCM 0.500 seconds, remote interrupt acknowledgment 0.218 seconds and recovery
+first PCM 0.484 seconds. The actual ESP32 greeting passed with 308,352 PCM bytes,
+154,176 samples at 24 kHz, 6.424 seconds of audio, zero clipping, close 1000
+acknowledged, cleanup complete and return to READY. The user confirmed clear
+voice, conversation and interruption. The PC remained powered on for the test
+client; its voice-hosting processes were off. No firmware change was made.
+
+Deployed a bounded CPU cloud warm controller and created Desktop `Modal Voice
+Warm` (15-minute A10 window) and `Modal Voice Status` (no GPU wake). Verified
+status and reusing the existing job; the trial job expires at 00:26:58 Pacific
+December 11. It continues without the PC, makes no persistent autoscaler
+override, and stops polling at expiry. Idle cold starts remain a roughly
+47-second observed readiness limitation, requiring prewarming for smooth use.
+
+At the billing snapshot saved 00:23:01 Pacific, metered usage was about $1.52,
+billed usage $0 and Volume charges $0. The live figures can reconcile and are
+not a final invoice. Reports remain under ignored `private/modal/` and
+`private/characters/azmo/modal-*-20261211-*`; physical evidence is
+`logs/modal-a10-pc-off-playback-20261211-summary.log`.
+
+## 2026-12-10: speaker static cleared by full power cycle
+
+User reported static during both speech and the local wake/cue. The PC bridge
+was healthy; a public voice check completed with first PCM at 1.000 seconds,
+mono PCM16 at 24 kHz and zero clipped samples. This verifies transport and
+sample bounds, not acoustic quality. Firmware review found no specific output
+format or buffer-lifetime fault.
+
+A serial ESP32 reset booted the existing image (`48fb4e2b0...`) at volume 85,
+but the user still heard static from the entirely local `t` cue. After the user
+disconnected all robot power for ten seconds and reconnected, the same cue was
+clear. The user then confirmed normal cloned speech was clear again. An attempted
+manual `v` check was correctly rejected as locally busy because a user conversation
+was already running; it is not counted as a passed greeting test.
+
+No firmware, gain, effects or service configuration was changed. The result
+isolates this incident to the local audio output/power path, but does not prove
+whether amplifier state, I2S state, power or a physical connection caused it.
+Evidence: `logs/static-check-*-20261210-*.log` and
+`private/characters/azmo/static-check-20261210-01/`.
+
+## 2026-12-10: desktop voice controls and memory release
+
+Created `Voice Clone Open.lnk` and `Voice Clone Close.lnk` on this user's Desktop,
+both targeting the repository's `tools/voice_clone_control.ps1`. Shortcut targets,
+quoted arguments, working directories and script parsing were verified. Open
+delegates to the installed single-instance supervisor; Close delegates to the
+existing managed stop and leaves the persistent pause flag. The installed logon
+trigger remains enabled with its 20-second delay.
+
+An Open call against the running service reused it successfully. The close test
+started idle, measured 2.43 GiB dedicated GPU memory for the verified voice
+process tree, and then confirmed every recorded voice process had exited, the
+health listener had closed, and the supervisor remained paused. Reopening loaded
+XTTS in 25.1 seconds, restored the named VPC connector and resumed healthy
+supervision. The public voice check returned first PCM in 0.906 seconds and
+completed its reply; consumed-ticket replay returned HTTP 401. The service was
+left running. No Windows reboot or human acoustic check was performed.
+
+Evidence: LocalAppData voice-bridge/desktop-control-before.json and service logs;
+private/characters/azmo/desktop-open-check-20261210-01.
+
+## 2026-12-10: persistent named tunnel through Workers VPC
+
+The account had no configured domain. Created a remotely managed named tunnel
+and an HTTP VPC Service, both named `esp32-companion-voice`, restricted to
+`127.0.0.1:8789`. The existing public `workers.dev` endpoint now reaches the PC
+through `VOICE_BRIDGE_VPC`, selected by `VOICE_BRIDGE_TRANSPORT=vpc`. No domain,
+GPU rental, or ESP32 endpoint change was needed. Workers VPC is free during the
+current beta; ordinary Worker limits still apply.
+
+The first candidate deployment was rejected by Cloudflare with permission error
+10196. The user completed browser authorization for Connectivity Directory access
+alongside the existing Wrangler scopes. Deployment then succeeded. The tunnel
+credential was validated against its ID and saved only in the ignored private
+folder; it is passed to cloudflared through `--token-file`, never in argv or logs.
+
+Candidate staging kept the working Quick Tunnel and the loaded GPU process alive.
+After connector readiness and the authenticated Worker probe passed, explicit
+activation selected VPC. The old connector was retained through conversation and
+hardware checks, then retired while idle. The updated scheduled supervisor is
+running, unpaused and healthy.
+
+Validation:
+
+- 38 Worker tests and the configured deployment dry-run passed. Tests cover
+  authentication, fixed private routing, failed upgrades, no silent fallback,
+  ticket handling and content-free bounded readiness probes.
+- 65 mocked tunnel-management checks and 14 repair-policy checks passed.
+  Dropbox hydrated files are accepted; real symlink/junction token paths are
+  rejected. Candidate failure preserves the previous connector and state.
+- The deployed VPC three-turn test passed: first PCM 0.812/1.484/0.672 seconds;
+  the middle turn was interrupted and the following question succeeded.
+  A consumed ticket was rejected with HTTP 401.
+- The ESP32 manual greeting played the complete 27,922-sample connection cue,
+  received HTTP 101 and completed 332,928 bytes / 166,464 samples of cloned audio
+  (6.936 seconds), with zero clipped output, close 1000, cleanup and wake rearmed.
+- A managed connector restart kept the same endpoint and tunnel identity, changed
+  connector process, and preserved the GPU process and start time. After retiring
+  the previous connector, a new voice test passed with first PCM 0.641 seconds
+  and ticket replay HTTP 401. Final health: `streaming_xtts_demon_tone`, ready,
+  zero active sessions, supervisor healthy/unpaused.
+
+This verifies a managed connector restart, not a full Windows reboot. Normal
+capture-triggered cue preemption and acoustic barge-in still need a human check.
+Evidence: private/characters/azmo/vpc-bridge-check-20261210-01;
+private/characters/azmo/vpc-restart-check-20261210-01;
+logs/connection-cue-vpc-success-20261210-{private,summary}.log.
+Private rollback receipts remain in private/vpc-changeover-20261210.
+
+## 2026-12-10: local initial-connection cue and streaming Demon tone
+
+Embedded the private, tone-processed ?One moment.? on the ESP32 (27,922 samples,
+1.163 seconds). It plays once per fresh session after accepted capture, plus
+in the manual no-microphone `v` greeting. ASK NOW, warm followups, volume 85 and
+recovery budgets are unchanged. The output owner preempts the cue in bounded
+writes for real speech; wake/VAD/pre-roll exclude its remaining room decay.
+
+Enabled the latency-safe `demon_tone` subset on the resident voice service with
+fixed -8 dB level compensation. Original whole-passage guard/full Demon modes
+remain available. Pitch layers were omitted because their streaming processors
+buffered over one second of audio before first output.
+
+Validation:
+
+- 109 voice tests, 17 character tests, 8 cue-asset tests, 13 latency-benchmark
+  tests and 5 effects-benchmark tests passed. The pipeline helper also has 3
+  passing adapter tests. Twenty C++ policy suites and 3 runtime suites passed;
+  preflash confirmed 328 compiled assertions, preserved NVS and excluded fixtures.
+- Forty CPU effect replays: tone first-block processing including construction
+  1.355/1.366 ms versus raw 0.130/0.155 ms; total 9.810/21.302 ms. RMS difference
+  -0.134/+0.074 dB, zero clipped samples. Full guard/DSP took 240.786/471.494 ms
+  after the complete PCM was available.
+- Twelve actual GPU pipeline runs: median first PCM raw 0.2084/0.2095 seconds
+  versus tone 0.2117/0.2126 seconds. About 3 ms observed overhead, with no extra
+  GPU allocation. This was local; the public tunnel was unavailable.
+- Guarded COM26 flash verified the expected MAC and written hashes. App size:
+  2,034,336 bytes; SHA256
+  `33a25eb6d552f89a0b7a81d6fdbaf3bf5ff9dd9f821651993e4da788d36b980f`.
+- Boot confirmed volume 85 and the enabled 27,922-sample cue. Manual `v` played
+  all samples successfully. The unavailable public route returned HTTP 503;
+  cleanup returned READY with wake count zero. One service-error tone followed,
+  without a false wake or crash.
+- Automatic approval review rejected a combined targeted profile-update and
+  process-restart command without a detailed reason. The existing managed
+  stop/start wrapper reloaded Python successfully but also replaced Quick Tunnel.
+  Cloudflare rejected new tunnel creation with HTTP 429 at 21:37, 21:42,
+  21:47 and 21:52 PST. The supervisor was resumed and respects five-minute provisioning
+  backoff. At 21:57 PST it created and activated a healthy replacement tunnel
+  automatically, while the local model stayed loaded.
+- After recovery, the first public fixture timed out without synthesis. A
+  subsequent complete three-turn check passed: first PCM 0.703/1.453/0.765 seconds,
+  interruption acknowledged on the middle turn, the following turn succeeded,
+  and consumed-ticket replay returned HTTP 401. This does not eliminate upstream
+  stalls or establish a physical microphone-to-speaker latency.
+- The ESP32 manual greeting then played the full connection cue and a successful
+  cloned reply: 257,664 bytes, 128,832 samples, 5.368 seconds, zero clipped output,
+  close 1000, cleanup complete and wake rearmed. Normal capture-triggered cue
+  preemption and acoustic barge-in still require a human conversation check.
+  Final local and public health were ready (`streaming_xtts_demon_tone`).
+
+Evidence: private/characters/azmo/effects-streaming-20261210-02;
+LocalAppData voice-preview/benchmarks/production-tone-20261210-01;
+logs/connection-cue-preflash-20261210.json and
+logs/connection-cue-cooldown-check-20261210-{private,summary}.log.
+Successful route evidence: private/characters/azmo/tone-bridge-check-20261210-02
+and logs/connection-cue-success-20261210-{private,summary}.log.
+Firmware recovery: recovery/2026-12-10-connection-cue; previous volume-85
+firmware retained separately.
+
+## 2026-12-10: speaker volume 85/100
+
+Changed the codec's default volume from100 to85. Standalone build and preflash
+checks passed, including314 compiled assertions and NVS preservation. Guarded
+flash verified COM26's expected MAC and all written hashes. App size1975968;
+SHA256 `8a06e21e9519500b77aca9e820c580f5df652ef3cc210390814928f9e88c30f0`.
+Boot confirmed `Audio codec started; output_volume=85`, wake initialization and
+Wi-Fi reconnect. Evidence: logs/volume85-preflash-20261210.json and
+logs/volume85-boot-20261210-summary.log. No capture, barge-in, timeout or voice
+service settings changed.
+
+## 2026-12-10: native XTTS streaming and smaller opening
+
+Activated raw native XTTS streaming (size10) with a 50-character first passage,
+then the existing 90-character passages. Kept one GPU owner, bounded frame
+buffering and cooperative generator cancellation. Separated output-buffer wait
+from the eight-second GPU compute budget, bounded socket sends to two seconds,
+and preserved ASK NOW, response deadlines, the tunnel and existing firmware.
+Added validated private PCM phrase caching. Automatic filler is off because
+the generated clips exceed the tested 0.8-second acknowledgement cap.
+
+Validation:
+
+- 100 voice bridge/effects/cache/streaming tests, 13 benchmark tests, and 17
+  character-profile tests passed (130 total). Tests cover early PCM, cancellation,
+  queue/compute/socket timeouts, slow consumers, no stale frames, filler priority,
+  unchanged real-answer deadlines and invalid-cache rejection.
+- 48 local GPU benchmark runs: median first PCM for selected mode 0.208/0.207s
+  versus guarded full-passage 1.275/3.122s on two fixed public texts. Zero clipped
+  PCM samples and zero ideal simulated underruns. Native streaming is not always
+  faster in total GPU time; detailed limits and paired guard results are in
+  [VOICE_LATENCY.md](VOICE_LATENCY.md). The first partial run hit a Dropbox file
+  lock; the complete run used LocalAppData and report saves now retry locks.
+- Public Worker/tunnel/Gemini path: completed fixture first PCM0.610/0.671s;
+  interrupted turn first PCM1.531s, exactly one interruption boundary and a
+  successful following turn. Replayed ticket rejected HTTP401.
+- COM26 fixed greeting: 270464 bytes, 135232 samples played, 5.634s audio,
+  output clipped0, close1000, cleanup1, wake rearmed. Manual greeting is buffered
+  and does not measure normal conversation's first sound. No firmware changed.
+- Final health: ready, streaming_xtts_clone, active_sessions0. Same existing
+  Cloudflare tunnel retained; supervisor pause cleared. Service reload24.1s.
+- Human listening and acoustic barge-in have not yet been repeated. No rented
+  GPU, paid service, remote voice upload or DeepSpeed environment was deployed.
+
+Evidence: LocalAppData voice-preview/benchmarks/20261210-02; ignored private
+characters/azmo/streaming-bridge-check-20261210-01; ignored
+logs/streaming-voice-hardware-20261210-{private,summary}.log. Rollback bridge and
+profile retained in private/voice-speed-rollback-20261210.
+
+## 2026-12-10: diagnostic OLED and quiet failure tones
+
+Replaced the face with four fixed text rows and removed the boot face/speaker
+demonstration. Added actual connection phases, microphone/turn/voice status,
+elapsed step time, copied final failures and a rounded-up retry countdown.
+Error patterns distinguish network, missing reply and synthesis/service
+failures; normal silence, cancellation, interruption and session expiry remain
+quiet. All output uses AudioService's existing owner, with capture/playback
+admission checks, short expiring notices, deduplication and wake echo suppression.
+ASK NOW timing, 100/100 volume, clone and recovery deadlines remain unchanged.
+
+Validation:
+
+- ESP-IDF standalone build passed; 19 native C++ policy suites and 3 runtime
+  suites passed. Preflash checks compiled 314 assertions, confirmed secure TLS,
+  disabled fixtures, saved NVS preservation and diagnostic feature strings.
+- Live-observer 15 tests and standalone-client 12 tests passed.
+- Flashed COM26, verified MAC `44:bd:8d:ec:38:e0` and all write hashes. App size
+  1,975,968 bytes; SHA256
+  `1ec25d951e85ceb4d70d5b23198b7d91e8b167200befff0175a17b92be38a4ea`.
+- Boot logs confirm four-row display, 200 ms update limit, volume100, and the
+  unchanged 10-second quiet/utterance and 600 ms silence settings.
+- Deliberate Wi-Fi disconnect at device time8.33s queued exactly one 280 ms
+  connection pattern. Wi-Fi reconnected at9.41s and screen returned READY.
+  No false wake or audio-output error appeared. The recent-error label cleared
+  after15s. Normal boot/idle produced no additional diagnostic tone.
+- Fixed synthetic greeting through Worker/tunnel/Gemini/XTTS succeeded with
+  126,976 PCM bytes, 63,488 played samples, 2.645s audio, zero clipped samples,
+  close1000 and wake rearmed. Screen events showed ticket, cloud link, Gemini
+  setup, THINKING, VOICE, SPEAKING and READY. No error tones on success.
+- Physical OLED readability and audible beep balance have not been confirmed
+  by a person; live microphone/barge-in was not repeated in this check.
+
+Evidence: `logs/diagnostic-ui-preflash.json`,
+`logs/diagnostic-ui-hardware-check.json`, the network/greeting private serial
+logs and summaries under `logs/diagnostic-ui-*`, and build/flash logs under
+`%LOCALAPPDATA%/ESP32_Companion/`. Recovery artifacts and manifest are saved in
+`recovery/2026-12-10-device-diagnostics/`; the prior fast-recovery image remains.
+Workers AI architecture/free-tier research is in [WORKERS_AI_VOICE.md](WORKERS_AI_VOICE.md);
+no provider change, inference trial or paid upgrade was performed.
+
 Current firmware source is `Source/esp32-companion/`; new build artifacts use `esp32_companion` names. Earlier boot identities, model names, hashes, and archive paths below are historical observations and remain unchanged.
+
+## 2026-12-10 - Shorter WAIT and bounded response recovery
+
+At the user's request, shortened the normal failure cooldown from 30 to 5
+seconds and setup acknowledgement from 20 to 10 seconds. After input EOF, the
+device and bridge now allow 12 seconds for first PCM, 8 seconds without new PCM
+and 25 seconds for generation. Metadata and queue notices cannot extend those
+deadlines. Completed buffered playback is excluded; native Gemini retains an
+audio-duration-aware completion grace. Empty completed output fails immediately.
+Provider Retry-After remains authoritative, and failed questions are not replayed.
+
+ASK NOW remains 10 seconds to begin speaking, with the existing separate
+10-second retained utterance limit and 600 ms silence endpoint. Capture, VAD,
+pre-roll, microphone gain, wake settings and the 100/100 speaker setting were
+not changed. The PC's Ethernet adapter was confirmed up; no network settings
+were modified.
+
+The bridge bounds queue wait to 2 seconds and actual GPU rendering to 8 seconds.
+Queue expiry rejects that request without poisoning a healthy renderer. A
+timed-out uncancellable GPU job marks health unready, rejects further work and
+lets the existing supervisor restart Python while preserving the tunnel.
+New firmware negotiates strict queue/synthesis/error notices after setup;
+older clients receive no extension. Normal live UI now distinguishes THINKING,
+QUEUED and VOICE before playback. Per-turn voice effects and interruption
+isolation remain intact. Pitch guard stays enabled; demon DSP stays optional.
+
+Validation: 33 backend tests, 16 C++ policy suites, 3 C++ runtime suites,
+15 observer tests and 12 standalone-client tests passed. Independent review
+covered early-VAD replacements, old interruption boundaries, cancelled queued
+work, buffered playback, strict endpoint-specific parsing and alternate
+setup-only compilation guards. The normal firmware build and preflash checks
+passed with 284 compiled assertions. App: 1,969,040 bytes, SHA256
+`52fc562810c65220095267665090a5843e55f56088c00625b96b84e73936bb0d`.
+Saved under `recovery/2026-12-10-fast-recovery/`, with the previous volume100
+image retained. Flashed the identity-verified COM26 device with write-hash
+verification and NVS preserved.
+
+The backend update retained the same tunnel PID and origin. This restart took
+167 seconds to load, including roughly 94.5 seconds verifying the checkpoint;
+the separate 300-second startup allowance prevented premature restart. It
+returned to healthy. The deployed subscribed test passed three turns, including
+interruption followed by another reply and consumed-ticket rejection401.
+First PCM: 3.812, 5.156 and 3.828 seconds. Queue/synthesis notices were observed.
+Evidence: `private/fast-recovery-live-20261210T183548/report.json`.
+
+Device status reported failure cooldown5000 and response policy12000/8000/25000,
+with setup10000 and completion grace3000. A hardware greeting then passed:
+220,672 PCM bytes, 110,336 played samples, 4.597 seconds of audio, zero clipped
+source samples, clean close1000, and return to wake-ready. Evidence:
+`logs/fast-recovery-policy-check-private.log` and
+`logs/fast-recovery-hardware-greeting-summary.log`. Fault deadlines were checked
+with deterministic tests, not induced by disrupting the production connection.
+Physical microphone interruption and the new normal-live screen transitions
+were not rechecked by a listening user during this update. Unbounded audio-owner
+cleanup joins remain a theoretical limitation; unsafe task termination was not
+introduced.
+
+## 2026-12-10 - Reboot recovery and recovered voice effects
+
+The user confirmed a PC reboot with the ESP32 connected over USB. Inspection
+found repeated voice-service startup failures, then Quick Tunnel provisioning
+HTTP 429 after the model became ready. The Worker health endpoint remained
+reachable. An isolated import diagnostic took 35.19 seconds and captured
+Librosa/Numba/LLVM compilation; the original startup allowance was 90 seconds.
+The supervisor also remained in `recovering` after its wrapper exited while
+the resident voice child continued running.
+
+Extended cold startup to a monotonic 300-second bound, enabled unbuffered Python
+and content-free loading-stage logs, and replaced the supervisor's captured
+native pipeline with a hidden process whose PID alone is awaited. Existing
+healthy-component reuse and the five-minute provisioning-429 cooldown remain.
+Four process-launcher regression checks cover a surviving long-lived child,
+paths containing spaces, sanitized failure exit codes and discarded output;
+14 startup/recovery policy assertions passed.
+
+Found the original MIT voice kernels in Azmo-Testbench revision
+`7f2881686b8c5d5baafe045ab174a32f215f4fb6`. Imported only DSP, pitch guard and
+their small data interfaces, with attribution. Added explicit raw/guard/guard_dsp
+modes, separate per-reply gain state, strict dependency/audio validation and
+bounded output. Pedalboard 0.9.24 and pyworld 0.3.5 were installed in the existing
+isolated voice environment. The current private profile enables guard; full
+DSP remains optional. Original profile retained in a private timestamped backup.
+
+On identical saved 8.056-second PCM, guard left the clean input sample-identical
+and added 111 ms. Guard plus DSP added 588 ms, kept sample count, had zero clipped
+samples and peak 0.95, but raised RMS 8.79 dB. Private raw, guarded, DSP and
+level-matched DSP comparison WAVs are in
+`private/characters/azmo/effects-ab-20261211T020849Z/`. These metrics do not
+establish perceptual preference. The 18 effects, 19 bridge and 17 preview tests
+passed, including per-reply/session state isolation and interruption handling.
+
+After restarting only the verified supervisor and voice process, the guarded
+model loaded in 45.6 seconds. The supervisor successfully created a tunnel,
+activated its Worker origin and reached healthy. Public synthetic testing passed
+three turns, interruption followed by another answer, and consumed-ticket
+rejection (HTTP 401). First PCM times: 4.734, 4.375 and 6.188 seconds. Evidence:
+`private/pitch-guard-live-20261210T181228/report.json`.
+
+The connected ESP32 then played a fixed cloned greeting without a reset or
+flash: 224,768 PCM bytes, 112,384 played samples, 4.682 seconds, zero clipped
+source samples, clean close code 1000, and return to wake-ready. Evidence:
+`logs/pitch-guard-hardware-greeting-summary.log`. This verifies physical playback
+and recovery; acoustic barge-in and listening preference were not rechecked.
+Firmware and its 100/100 volume remain unchanged. No cloud GPU account or paid
+deployment was created. Connection guidance and cloud alternatives are recorded
+in `CONNECTION_RECOVERY.md` and `CLOUD_VOICE_OPTIONS.md`.
 
 ## 2026-12-10 - GitHub publication checks
 

@@ -210,6 +210,10 @@ void AudioService::AudioInputTask() {
 #if CONFIG_COMPANION_HARDWARE_DIAGNOSTICS
                     report_mic_levels(data);
 #endif
+                    // Keep draining the microphone and advancing AFE, but do
+                    // not let our error beeps become wake-word input. This
+                    // gate remains effective if the UI rearms wake meanwhile.
+                    if (IsErrorToneBusy() || IsConnectionCueBusy()) std::fill(data.begin(), data.end(), 0);
                     wake_word_->Feed(data);
                     continue;
                 }
@@ -226,6 +230,7 @@ void AudioService::AudioInputTask() {
 #if CONFIG_COMPANION_HARDWARE_DIAGNOSTICS
 bool AudioService::BeginLocalCapture(uint32_t request_id, bool retain_question) {
     std::lock_guard<std::mutex> lock(local_capture_mutex_);
+    if (IsErrorToneBusy() || IsConnectionCueBusy()) return false;
 #if CONFIG_COMPANION_FOLLOWUP
     if (question_stream_ || (barge_in_ && !barge_in_->stream->finished.load(std::memory_order_acquire))) return false;
 #endif
@@ -450,6 +455,7 @@ void AudioService::RunLocalCapture() {
 bool AudioService::BeginQuestionStream(uint32_t request_id) {
     if (!request_id || IsDiagnosticPcmBusy()) return false;
     std::lock_guard<std::mutex> lock(local_capture_mutex_);
+    if (IsErrorToneBusy() || IsConnectionCueBusy()) return false;
     if (codec_ == nullptr || local_capture_requested_ || local_capture_result_ready_ || question_audio_ || question_stream_ ||
         (barge_in_ && !barge_in_->stream->finished.load(std::memory_order_acquire)) ||
         codec_->input_sample_rate() != 16000 || codec_->input_channels() != 1 ||
@@ -471,6 +477,7 @@ bool AudioService::BeginQuestionStream(uint32_t request_id) {
 bool AudioService::BeginQuestionStreamFixture(uint32_t request_id, const int16_t* pcm, size_t samples, bool speech) {
     if (!request_id || IsDiagnosticPcmBusy()) return false;
     std::lock_guard<std::mutex> lock(local_capture_mutex_);
+    if (IsErrorToneBusy() || IsConnectionCueBusy()) return false;
     if (local_capture_requested_ || local_capture_result_ready_ || question_audio_ || question_stream_ ||
         (barge_in_ && !barge_in_->stream->finished.load(std::memory_order_acquire)) ||
         (xEventGroupGetBits(event_group_) & AS_EVENT_WAKE_WORD_RUNNING)) return false;
@@ -591,7 +598,11 @@ bool AudioService::ReleaseQuestionStream(uint32_t request_id) {
 }
 
 std::shared_ptr<companion_question::QuestionStream> AudioService::BeginBargeIn(uint32_t request_id, AudioPcmStream& playback) {
+    // Flush the local wait phrase before arming DMA-reference capture. Flushing
+    // after BeginDuplexCapture would mute that listener's reference history.
+    if (!StopConnectionCueForReply()) return nullptr;
     std::lock_guard<std::mutex> lock(local_capture_mutex_);
+    if (IsErrorToneBusy()) return nullptr;
     if (!request_id || !codec_ || codec_->input_sample_rate() != 16000 || codec_->output_sample_rate() != 24000 ||
         local_capture_requested_ || local_capture_result_ready_ || question_audio_ ||
         (question_stream_ && !question_stream_->finished.load(std::memory_order_acquire)) ||
@@ -674,7 +685,13 @@ void AudioService::RunBargeIn() {
                 capture->vad_frame[vad_used++] = cleaned[sample];
                 if (vad_used != companion_barge::kFrameSamples) continue;
                 vad_used = 0;
-                const bool speech = vad_process(capture->vad, capture->vad_frame, 16000, 20) == VAD_SPEECH;
+                // A cue can be truncated just before this fresh AEC listener
+                // starts. Keep its room decay out of both VAD and pre-roll.
+                // AEC itself continues; no playback or capture budget is delayed.
+                const bool cue_echo = companion_connection_cue::SuppressResidualEcho(esp_timer_get_time(),
+                    connection_cue_quiet_until_us_.load(std::memory_order_acquire), gate.accepted());
+                if (cue_echo) std::fill(capture->vad_frame, capture->vad_frame + companion_barge::kFrameSamples, 0);
+                const bool speech = !cue_echo && vad_process(capture->vad, capture->vad_frame, 16000, 20) == VAD_SPEECH;
                 if (speech) last_speech = esp_timer_get_time();
                 const auto decision = gate.Feed(speech);
                 result.captured_samples += 320;
@@ -850,13 +867,52 @@ void AudioService::AudioOutputTask() {
         auto task = std::move(audio_playback_queue_.front());
         audio_playback_queue_.pop_front();
         output_in_progress_ = true;
+        bool connection_cue_wrote_audio = false;
 #if CONFIG_COMPANION_GEMINI_VOICE_PROBE
         const bool diagnostic_can_write = !diagnostic_error_ && !diagnostic_stop_;
 #endif
         audio_queue_cv_.notify_all();
         lock.unlock();
 #if CONFIG_COMPANION_GEMINI_VOICE_PROBE
-        if (task->diagnostic_pcm) {
+        if (task->connection_cue_pcm) {
+            bool healthy = true;
+            size_t played = 0;
+            const auto deadline = esp_timer_get_time() +
+                static_cast<int64_t>(task->connection_cue_samples) * 1000000 / 24000 + 750000;
+            const int16_t silence[companion_connection_cue::kWriteSamples]{};
+            for (size_t offset = 0; healthy && offset < task->connection_cue_samples + companion_connection_cue::kTailSamples;) {
+                if (connection_cue_cancelled_.load(std::memory_order_acquire)) break;
+                const bool tail = offset >= task->connection_cue_samples;
+                const auto count = std::min<size_t>(companion_connection_cue::kWriteSamples,
+                    (tail ? task->connection_cue_samples + companion_connection_cue::kTailSamples : task->connection_cue_samples) - offset);
+                size_t written = 0;
+                healthy = esp_timer_get_time() < deadline && codec_->WriteDiagnosticPcm(
+                    tail ? silence : task->connection_cue_pcm + offset, count, written, 100) == ESP_OK && written == count;
+                if (!tail) played += written;
+                offset += count;
+            }
+            const bool cancelled = connection_cue_cancelled_.load(std::memory_order_acquire);
+            connection_cue_wrote_audio = played > 0;
+            if ((!healthy || cancelled) && codec_->FlushPlayback() != ESP_OK) healthy = false;
+            ESP_LOGI(TAG, "CONNECTION_CUE finished=1 cancelled=%d ok=%d played_samples=%u", cancelled, healthy,
+                static_cast<unsigned>(played));
+        } else if (task->error_tone) {
+            // The output owner also owns feedback. Short bounded writes keep
+            // a failed audio peripheral from stranding the feedback gate.
+            bool healthy = true;
+            const auto deadline = esp_timer_get_time() + 1000000;
+            for (size_t offset = 0; healthy && offset < task->pcm.size(); offset += 480) {
+                size_t written = 0;
+                const auto count = std::min<size_t>(480, task->pcm.size() - offset);
+                healthy = esp_timer_get_time() < deadline &&
+                    codec_->WriteDiagnosticPcm(task->pcm.data() + offset, count, written, 100) == ESP_OK &&
+                    written == count;
+            }
+            if (!healthy) {
+                codec_->FlushPlayback();
+                ESP_LOGW(TAG, "Feedback tone output failed; discarded");
+            }
+        } else if (task->diagnostic_pcm) {
             size_t written = 0;
             const auto error = diagnostic_can_write
                 ? codec_->WriteDiagnosticPcm(task->pcm.data(), task->pcm.size(), written, 250) : ESP_FAIL;
@@ -870,6 +926,16 @@ void AudioService::AudioOutputTask() {
         { codec_->OutputData(task->pcm); }
         lock.lock();
         output_in_progress_ = false;
+        if (task->connection_cue_pcm) {
+            if (connection_cue_wrote_audio) connection_cue_quiet_until_us_.store(
+                esp_timer_get_time() + companion_connection_cue::kWakeQuietUs, std::memory_order_release);
+            connection_cue_active_.store(false, std::memory_order_release);
+        }
+        if (task->error_tone) {
+            error_tone_quiet_until_us_.store(esp_timer_get_time() + companion_feedback::kWakeQuietUs,
+                std::memory_order_release);
+            error_tone_active_.store(false, std::memory_order_release);
+        }
 #if CONFIG_COMPANION_GEMINI_VOICE_PROBE
         if (diagnostic_abandoned_ && audio_playback_queue_.empty()) {
             diagnostic_playback_ = false; diagnostic_abandoned_ = false;
@@ -980,12 +1046,16 @@ void AudioService::SetDecodeSampleRate(int sample_rate) {
 
 bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioCuePacket> packet) {
     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+    if (IsErrorToneBusy() || IsConnectionCueBusy()) return false;
 #if CONFIG_COMPANION_GEMINI_VOICE_PROBE
     if (diagnostic_playback_) return false;
 #endif
     audio_queue_cv_.wait(lock, [this]() {
         return audio_decode_queue_.size() < MAX_DECODE_PACKETS_IN_QUEUE;
     });
+    // A feedback task may have acquired the now-empty output while this
+    // producer was asleep waiting for decode capacity.
+    if (IsErrorToneBusy() || IsConnectionCueBusy()) return false;
     audio_decode_queue_.push_back(std::move(packet));
     audio_queue_cv_.notify_all();
     return true;
@@ -1107,7 +1177,116 @@ void AudioService::PlaySound(const std::string_view& ogg) {
     }
 }
 
+bool AudioService::IsErrorToneBusy() const {
+    return error_tone_active_.load(std::memory_order_acquire) ||
+        esp_timer_get_time() < error_tone_quiet_until_us_.load(std::memory_order_acquire);
+}
+
+bool AudioService::IsConnectionCueBusy() const {
+    return connection_cue_active_.load(std::memory_order_acquire) ||
+        esp_timer_get_time() < connection_cue_quiet_until_us_.load(std::memory_order_acquire);
+}
+
+void AudioService::PrepareConnectionCue(uint32_t capture_id) {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    connection_cue_request_ = capture_id;
+}
+
+void AudioService::CancelConnectionCue() {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    connection_cue_request_ = 0;
+    connection_cue_cancelled_.store(true, std::memory_order_release);
+    audio_queue_cv_.notify_all();
+}
+
+bool AudioService::StopConnectionCueForReply() {
+    std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+    connection_cue_request_ = 0;
+    connection_cue_cancelled_.store(true, std::memory_order_release);
+    audio_queue_cv_.notify_all();
+    // Owner writes are bounded to100ms, with20ms normal cancellation granularity.
+    // Real speech never waits for the entire cached utterance to finish.
+    return audio_queue_cv_.wait_for(lock, std::chrono::milliseconds(250), [this]() {
+        return !connection_cue_active_.load(std::memory_order_acquire);
+    });
+}
+
+bool AudioService::TryPlayConnectionCue(uint32_t capture_id, const int16_t* pcm, size_t samples, bool require_capture) {
+#if CONFIG_COMPANION_FOLLOWUP
+    if (!capture_id || !pcm || !samples || samples > companion_connection_cue::kMaxSamples || !codec_ ||
+        codec_->output_sample_rate() != 24000 || codec_->output_channels() != 1) return false;
+    std::unique_lock<std::mutex> capture_lock(local_capture_mutex_, std::try_to_lock);
+    if (!capture_lock.owns_lock() || local_capture_requested_ || local_capture_result_ready_ || question_audio_ || barge_in_ ||
+        (xEventGroupGetBits(event_group_) & AS_EVENT_WAKE_WORD_RUNNING)) return false;
+    if (require_capture) {
+        if (!question_stream_ || question_stream_->request() != capture_id ||
+            !question_stream_->finished.load(std::memory_order_acquire) || !question_stream_->result.success ||
+            !question_stream_->speech_started.load(std::memory_order_acquire) ||
+            question_stream_->cancelled.load(std::memory_order_acquire)) return false;
+    } else if (question_stream_) return false; // Explicit no-microphone fixed greeting only.
+    std::unique_lock<std::mutex> lock(audio_queue_mutex_, std::try_to_lock);
+    if (!lock.owns_lock() || connection_cue_request_ != capture_id || IsErrorToneBusy() || IsConnectionCueBusy() ||
+        diagnostic_playback_ || output_in_progress_ || decode_in_progress_ ||
+        !audio_decode_queue_.empty() || !audio_playback_queue_.empty()) return false;
+    try {
+        auto task = std::make_unique<AudioTask>();
+        task->connection_cue_pcm = pcm;
+        task->connection_cue_samples = samples;
+        audio_playback_queue_.push_back(std::move(task));
+    } catch (const std::bad_alloc&) { return false; }
+    connection_cue_request_ = 0;
+    connection_cue_cancelled_.store(false, std::memory_order_release);
+    connection_cue_active_.store(true, std::memory_order_release);
+    audio_queue_cv_.notify_all();
+    return true;
+#else
+    (void)capture_id; (void)pcm; (void)samples; (void)require_capture;
+    return false;
+#endif
+}
+
+bool AudioService::TryPlayErrorTone(companion_feedback::ErrorTone tone) {
+#if CONFIG_COMPANION_GEMINI_VOICE_PROBE
+    const auto samples = companion_feedback::ToneSamples(tone);
+    if (!samples || !codec_ || codec_->output_sample_rate() != static_cast<int>(companion_feedback::kToneSampleRate) ||
+        codec_->output_channels() != 1) return false;
+#if CONFIG_COMPANION_HARDWARE_DIAGNOSTICS
+    // Lock order is capture then output. Try-lock means even a concurrent
+    // capture teardown cannot hold up the UI merely to produce a beep.
+    std::unique_lock<std::mutex> capture_lock(local_capture_mutex_, std::try_to_lock);
+    if (!capture_lock.owns_lock() || local_capture_requested_ || local_capture_result_ready_) return false;
+#if CONFIG_COMPANION_GEMINI_QUESTION_PROBE
+    if (question_audio_) return false;
+#endif
+#if CONFIG_COMPANION_FOLLOWUP
+    if (question_stream_ || barge_in_) return false;
+#endif
+#endif
+    std::unique_lock<std::mutex> lock(audio_queue_mutex_, std::try_to_lock);
+    if (!lock.owns_lock() || IsErrorToneBusy() || IsConnectionCueBusy() || esp_timer_get_time() < next_error_tone_us_ ||
+        diagnostic_playback_ || output_in_progress_ || decode_in_progress_ ||
+        !audio_decode_queue_.empty() || !audio_playback_queue_.empty()) return false;
+    try {
+        auto task = std::make_unique<AudioTask>();
+        task->pcm.resize(samples);
+        if (!companion_feedback::FillTone(tone, task->pcm.data(), task->pcm.size())) return false;
+        task->error_tone = true;
+        audio_playback_queue_.push_back(std::move(task));
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    error_tone_active_.store(true, std::memory_order_release);
+    next_error_tone_us_ = esp_timer_get_time() + companion_feedback::kToneCooldownUs;
+    audio_queue_cv_.notify_all();
+    return true;
+#else
+    (void)tone;
+    return false;
+#endif
+}
+
 bool AudioService::IsIdle() {
+    if (IsErrorToneBusy() || IsConnectionCueBusy()) return false;
 #if CONFIG_COMPANION_HARDWARE_DIAGNOSTICS
     {
         std::lock_guard<std::mutex> capture_lock(local_capture_mutex_);
@@ -1130,14 +1309,15 @@ bool AudioService::IsIdle() {
 #if CONFIG_COMPANION_GEMINI_VOICE_PROBE
 bool AudioService::IsDiagnosticPcmBusy() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
-    return diagnostic_playback_;
+    return diagnostic_playback_ || connection_cue_active_.load(std::memory_order_acquire);
 }
 
 bool AudioService::PlayDiagnosticPcm(const int16_t* pcm, size_t samples, uint32_t& played) {
     played = 0;
     if (!pcm || !samples || samples > 24000 * 20 || codec_->output_sample_rate() != 24000 || codec_->output_channels() != 1) return false;
+    if (!StopConnectionCueForReply()) return false;
     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
-    if (diagnostic_playback_ || output_in_progress_ || decode_in_progress_ ||
+    if (IsErrorToneBusy() || diagnostic_playback_ || output_in_progress_ || decode_in_progress_ ||
         !audio_decode_queue_.empty() || !audio_playback_queue_.empty()) return false;
     diagnostic_playback_ = true; diagnostic_error_ = false; diagnostic_stop_ = false; diagnostic_written_ = 0;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(samples / 24 + 2000);
@@ -1185,8 +1365,9 @@ bool AudioService::PlayStreamingPcm(const int16_t* pcm, size_t capacity_samples,
     stream.done_us.store(0, std::memory_order_relaxed);
     if (!pcm || !capacity_samples || capacity_samples > 24000 * 20 || !codec_ ||
         codec_->output_sample_rate() != 24000 || codec_->output_channels() != 1) return false;
+    if (!StopConnectionCueForReply()) return false;
     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
-    if (diagnostic_playback_ || output_in_progress_ || decode_in_progress_ ||
+    if (IsErrorToneBusy() || diagnostic_playback_ || output_in_progress_ || decode_in_progress_ ||
         !audio_decode_queue_.empty() || !audio_playback_queue_.empty()) return false;
     diagnostic_playback_ = true; diagnostic_error_ = false; diagnostic_stop_ = false; diagnostic_written_ = 0;
     stream.started_us.store(0, std::memory_order_relaxed);
@@ -1286,6 +1467,12 @@ void AudioService::SetModelsList(srmodel_list_t* models_list) {
 
     if (wake_word_) {
         wake_word_->OnWakeWordDetected([this](const std::string& wake_word) {
+            if (IsErrorToneBusy() || IsConnectionCueBusy()) {
+                // AFE stops itself before calling us. An in-flight detection
+                // discarded during feedback must not silently disarm wake.
+                if (IsWakeWordRunning()) wake_word_->Start();
+                return;
+            }
             if (callbacks_.on_wake_word_detected) {
                 callbacks_.on_wake_word_detected(wake_word);
             }

@@ -6,6 +6,7 @@
 #include "transport_write_policy.h"
 #include "question_stream.h"
 #include "live_barge_policy.h"
+#include "response_recovery_policy.h"
 #include "numeric_log.h"
 #if COMPANION_QUESTION_FIXTURE
 #include "question_fixture.h"
@@ -100,19 +101,27 @@ public:
         ESP_LOGI("CompanionGemini", "CONNECT_BEGIN no_question=0 no_audio_upload=0 conversation=1 voice_bridge=%d audio_limit=%u psram_free=%u",
             endpoint_ == companion_session::Endpoint::VoiceBridge, static_cast<unsigned>(reply_.capacity()),
             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+        CompanionSessionProbe::SetConnectionPhase(CompanionSessionProbe::ConnectionPhase::Transport);
         const int connected = esp_transport_connect(ws_, host, 443, 8000);
         result.connection.upgrade_http = esp_transport_ws_get_upgrade_request_status(ws_);
         if (connected || result.connection.upgrade_http != 101) return Fail("websocket_upgrade_failed");
         const auto upgrade_ms = static_cast<unsigned>((esp_timer_get_time() - started) / 1000);
+        CompanionSessionProbe::SetConnectionPhase(CompanionSessionProbe::ConnectionPhase::Setup);
         char setup[] = "{\"setup\":{\"model\":\"models/gemini-3.8-live\"}}";
         const bool sent = Send(1, setup, sizeof(setup) - 1, 3000);
         mbedtls_platform_zeroize(setup, sizeof(setup));
         if (!sent) return Fail("setup_send_failed");
-        const auto deadline = esp_timer_get_time() + 20000000;
+        const auto deadline = esp_timer_get_time() + companion_response::kSetupTimeoutUs;
         while (!result.connection.setup_ack && esp_timer_get_time() < deadline) if (!Pump(100)) return false;
         if (result.connection.setup_ack) ESP_LOGI(tag_, "CONNECTION_TIMING upgrade_ms=%u ready_ms=%u",
             upgrade_ms, static_cast<unsigned>((esp_timer_get_time() - started) / 1000));
-        return result.connection.setup_ack || Fail("setup_timeout");
+        if (!result.connection.setup_ack) return Fail("setup_timeout");
+        if (endpoint_ == companion_session::Endpoint::VoiceBridge) {
+            char status[sizeof(companion_voice::kBridgeStatusRequest)];
+            std::memcpy(status, companion_voice::kBridgeStatusRequest, sizeof(status));
+            if (!Send(1, status, sizeof(status) - 1, 1000)) return Fail("bridge_status_send_failed");
+        }
+        return true;
     }
     ~Conversation() {
         if (ws_) { esp_transport_close(ws_); esp_transport_destroy(ws_); }
@@ -172,10 +181,16 @@ public:
         turn.input_ended = true;
         turn.upload_ms = (esp_timer_get_time() - upload_started) / 1000;
         ESP_LOGI(tag_, "INPUT turn=%u bytes=%u chunks=%u stream_ended=1 input_cleared=1", number, turn.input_bytes, turn.input_chunks);
-        const auto deadline = esp_timer_get_time() + 30000000;
-        while (!reply_.state.generation_complete && !reply_.state.turn_complete && esp_timer_get_time() < deadline)
+        companion_response::Watchdog response(endpoint_ == companion_session::Endpoint::Gemini);
+        response.Start(esp_timer_get_time());
+        while (!reply_.state.generation_complete && !reply_.state.turn_complete) {
+            const auto now = esp_timer_get_time();
+            response.Observe(now, reply_.state.bytes, reply_.state.generation_complete, reply_.state.turn_complete);
+            const auto failure = response.Check(now);
+            if (failure != companion_response::Failure::None) return Fail(companion_response::Reason(failure));
             if (!Pump(100)) return false;
-        if ((!reply_.state.generation_complete && !reply_.state.turn_complete) || !reply_.state.bytes) return Fail("turn_timeout");
+        }
+        if (!reply_.state.bytes) return Fail("empty_audio_turn");
         turn.audio_bytes = reply_.state.bytes; turn.audio_chunks = reply_.state.chunks;
         turn.duration_ms = turn.audio_bytes / 48; turn.rms = reply_.rms(); turn.peak = reply_.state.peak; turn.clipped = reply_.state.clipped;
         CompanionSessionProbe::SetConversationStage(CompanionSessionProbe::VoiceStage::Speaking, number);
@@ -204,9 +219,10 @@ public:
         while (healthy && esp_timer_get_time() < settle) healthy = Pump(20);
         turn.playback_ms = (esp_timer_get_time() - started) / 1000;
         if (!healthy) return false;
+        const auto deadline = esp_timer_get_time() + companion_response::kCompletionGraceUs;
         while (!reply_.state.turn_complete && esp_timer_get_time() < deadline) if (!Pump(50)) return false;
         turn.turn_complete = reply_.state.turn_complete;
-        if (!turn.turn_complete) return Fail("turn_timeout");
+        if (!turn.turn_complete) return Fail("completion_timeout");
         if (!playback.ok || turn.played_samples * 2 != turn.audio_bytes) return Fail("playback_failed");
         ++result.completed_turns;
         ESP_LOGI(tag_, "TURN turn=%u complete=1 audio_bytes=%u chunks=%u sample_rate=24000 played_samples=%u duration_ms=%u rms=%u peak=%u clipped=%u playback_ms=%u",
@@ -246,8 +262,9 @@ public:
             if (!ended) return Fail("audio_end_failed");
             turn.input_ended = true;
             turn.upload_ms = static_cast<unsigned>((esp_timer_get_time() - upload.started_us) / 1000);
-            upload.response_deadline_us = esp_timer_get_time() + 30000000;
-            CompanionSessionProbe::SetConversationStage(CompanionSessionProbe::VoiceStage::Connecting, number);
+            upload.response = companion_response::Watchdog(endpoint_ == companion_session::Endpoint::Gemini);
+            upload.response.Start(esp_timer_get_time());
+            CompanionSessionProbe::SetConversationStage(CompanionSessionProbe::VoiceStage::Thinking, number);
             ESP_LOGI(tag_, "INPUT turn=%u request=%lu bytes=%u chunks=%u ended=1 upload_ms=%u live=1", number,
                 static_cast<unsigned long>(input->request()), turn.input_bytes, turn.input_chunks, turn.upload_ms);
         }
@@ -402,6 +419,7 @@ public:
             if (early_response.reset_ready(reply_.state.turn_complete)) {
                 if (!early_response.Reset()) { Fail("early_response_limit"); healthy = false; break; }
                 reply_.Clear();
+                upload.response.DiscardUnheard();
                 handoff = companion_live_barge::Handoff{};
                 server_reported = false;
                 turn.first_audio_ms = turn.generation_complete_ms = turn.turn_complete_ms = 0;
@@ -410,8 +428,12 @@ public:
             }
             const bool playback_done = !playback_started || playback.done.load(std::memory_order_acquire);
             if (handoff.current_done(turn.input_ended, playback_done)) break;
-            if (upload.response_deadline_us && esp_timer_get_time() >= upload.response_deadline_us) {
-                Fail("turn_timeout"); healthy = false; break;
+            const auto now = esp_timer_get_time();
+            upload.response.Observe(now, reply_.state.bytes, reply_.state.generation_complete,
+                                    reply_.state.turn_complete, handoff.interrupted());
+            const auto response_failure = upload.response.Check(now);
+            if (response_failure != companion_response::Failure::None) {
+                Fail(companion_response::Reason(response_failure)); healthy = false; break;
             }
             if (!Pump(10)) { healthy = false; break; }
             if (!upload.started_us && reply_.state.bytes) { Fail("unsolicited_audio"); healthy = false; break; }
@@ -757,7 +779,11 @@ private:
                 if (!ok) Fail("oversized_close_drain");
             } else if (!result.connection.setup_ack) {
                 ok = companion_gemini::IsSetupComplete(std::string_view(message_.data, frames_.message_size()));
-                if (ok) { result.connection.setup_ack = true; result.connection.ack_bytes = frames_.message_size(); }
+                if (ok) {
+                    result.connection.setup_ack = true;
+                    result.connection.ack_bytes = frames_.message_size();
+                    CompanionSessionProbe::SetConnectionPhase(CompanionSessionProbe::ConnectionPhase::Ready);
+                }
                 else Fail("unexpected_setup_response");
             } else {
                 const bool first_audio = !reply_.state.bytes;
@@ -767,6 +793,12 @@ private:
                 if (!ok) Fail(reply_.reason);
                 if (ok && active_turn_) {
                     auto& turn = result.ForTurn(active_turn_);
+                    if (turn.input_ended && !reply_.state.bytes && !reply_.state.interrupted) {
+                        if (reply_.state.bridge_status == companion_voice::BridgeStatus::Queued)
+                            CompanionSessionProbe::SetConversationStage(CompanionSessionProbe::VoiceStage::Queued, active_turn_);
+                        else if (reply_.state.bridge_status == companion_voice::BridgeStatus::Synthesizing)
+                            CompanionSessionProbe::SetConversationStage(CompanionSessionProbe::VoiceStage::Synthesizing, active_turn_);
+                    }
                     const auto elapsed = static_cast<unsigned>((esp_timer_get_time() - turn_started_us_) / 1000);
                     if (first_audio && reply_.state.bytes) turn.first_audio_ms = elapsed;
                     if (!generated && reply_.state.generation_complete) turn.generation_complete_ms = elapsed;

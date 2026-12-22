@@ -1,0 +1,26 @@
+ESP32 VOICE SERVER
+
+For everyday use, leave the robot on demand. Give it power and Wi-Fi.
+You can turn the PC off. There is no Windows startup task.
+
+1  Enable On Demand
+   Restore normal access after Close, or end a warm window early.
+   The robot can wake the server. Existing conversations can finish.
+
+2  Open Now (15 min)
+   Warm up the voice for a demo. Wait for READY. This uses Modal credits.
+   Opening again reuses the active window. When it ends, the robot keeps
+   access and the GPU can sleep after about a minute of inactivity.
+
+3  Check Status
+   Check robot access, GPU allocation and any recorded warm window.
+   Checking leaves a sleeping GPU asleep.
+
+4  Close Server
+   Press Y to interrupt conversations and block voice until you run 1 or 2.
+   Simply closing a script window leaves the cloud service as it was.
+
+5  Renew Modal Login
+   Use this only when the PC's management login expires. Sign in to the
+   robot's workspace in your browser, then run Check Status again.
+   The robot has its own access and can keep working while the PC is signed out.

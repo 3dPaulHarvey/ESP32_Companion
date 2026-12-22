@@ -56,7 +56,7 @@ protected:
 
     int input_sample_rate_ = 0;
     int output_sample_rate_ = 0;
-    int output_volume_ = 100;
+    int output_volume_ = 85;
 
     virtual int Read(int16_t* dest, int samples) = 0;
     virtual int Write(const int16_t* data, int samples) = 0;

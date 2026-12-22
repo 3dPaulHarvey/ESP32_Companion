@@ -10,6 +10,9 @@ class Display {
 public:
     virtual ~Display() = default;
     virtual void SetStatus(const char* status) = 0;
+    // Compact local diagnostics below the status heading. Supply allowlisted
+    // state descriptions, never speech, credentials, addresses or URLs.
+    virtual void SetDiagnostics(const char* link, const char* detail, const char* hint) = 0;
     virtual void SetFaceState(FaceState state) = 0;
 
 protected:

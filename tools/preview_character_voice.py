@@ -1,7 +1,7 @@
-"""Inspect or render a private XTTS reference voice, without changing the robot.
+"""Inspect or render private XTTS with optional pinned upstream voice effects.
 
-The preview deliberately does not impersonate missing upstream DSP: its WAV and
-report are explicitly raw XTTS. Character text, references and output stay local.
+Character text, references and output stay local. Reports identify the selected
+processing mode; previews never change the running robot.
 """
 from __future__ import annotations
 
@@ -117,8 +117,12 @@ def download_model(directory: Path) -> None:
     }, indent=2) + "\n", encoding="utf-8")
 
 
-def render(profile: dict, references: list[Path], text: str, model_dir: Path, output: Path) -> dict:
+def render(profile: dict, references: list[Path], text: str, model_dir: Path, output: Path,
+           effects_mode: str | None = None) -> dict:
     model_hashes = validate_model(model_dir)
+    from voice_effects import VoiceEffects
+    effects_mode = effects_mode or profile.get("runtime_effects", "raw")
+    effects = VoiceEffects(profile, mode=effects_mode).new_reply()
     import numpy as np
     import torch
     from TTS.config.shared_configs import BaseDatasetConfig
@@ -142,7 +146,7 @@ def render(profile: dict, references: list[Path], text: str, model_dir: Path, ou
     if config.audio.output_sample_rate != 24000:
         raise ValueError("Expected the 24 kHz XTTS checkpoint")
     start = time.perf_counter()
-    print("Loading XTTS on the GPU; raw clone preview, original effects are not applied.", flush=True)
+    print(f"Loading XTTS on the GPU; effects mode={effects_mode}.", flush=True)
     model = Xtts.init_from_config(config)
     # These are the explicit configuration types in the official XTTS checkpoint.
     # Do not accept arbitrary classes or load private upstream pickle caches.
@@ -165,10 +169,11 @@ def render(profile: dict, references: list[Path], text: str, model_dir: Path, ou
             pcm = np.asarray(result["wav"], dtype=np.float32).reshape(-1)
             if not len(pcm) or not np.isfinite(pcm).all():
                 raise RuntimeError("XTTS returned invalid audio")
+            pcm, effect_metrics = effects.process(pcm, sample_rate=24000)
             if index:
                 pieces.append(np.zeros(round(24000 * settings.get("inter_chunk_gap_ms", 120) / 1000), dtype=np.float32))
             pieces.append(pcm)
-            timings.append({"characters": len(chunk), "seconds": round(time.perf_counter() - chunk_start, 3), "audio_seconds": round(len(pcm) / 24000, 3)})
+            timings.append({"characters": len(chunk), "seconds": round(time.perf_counter() - chunk_start, 3), "audio_seconds": round(len(pcm) / 24000, 3), "effects": effect_metrics})
             print(f"Generated chunk {index + 1}/{len(chunks)}.", flush=True)
     samples = np.concatenate(pieces)
     peak = float(np.max(np.abs(samples)))
@@ -181,7 +186,11 @@ def render(profile: dict, references: list[Path], text: str, model_dir: Path, ou
         wav.setframerate(24000)
         wav.writeframes(pcm16.tobytes())
     report = {
-        "pipeline": "raw_xtts_clone", "original_dsp_applied": False, "original_pitch_guard_applied": False,
+        "pipeline": {"raw": "raw_xtts_clone", "guard": "xtts_pitch_guard", "guard_dsp": "xtts_pitch_guard_demon_dsp",
+                     "demon_tone": "xtts_demon_tone"}[effects_mode],
+        "original_dsp_applied": effects_mode == "guard_dsp",
+        "original_pitch_guard_applied": effects_mode in {"guard", "guard_dsp"},
+        "streaming_demon_tone_applied": effects_mode == "demon_tone",
         "model_repository": MODEL_REPOSITORY, "model_revision": MODEL_REVISION,
         "model_file_sha256": model_hashes,
         "profile_id": profile.get("id"), "reference_sha256": [item["sha256"] for item in profile["reference_audio"]["files"]],
@@ -193,7 +202,7 @@ def render(profile: dict, references: list[Path], text: str, model_dir: Path, ou
         "total_seconds": round(time.perf_counter() - start, 3),
         "versions": {name: importlib.metadata.version(name) for name in ("coqui-tts", "transformers", "torch", "torchaudio")},
         "gpu": torch.cuda.get_device_name(0), "wav_sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
-        "limitation": "Reference-conditioned XTTS preview only. The original DSP and pitch guard implementations were not supplied. Fixed seed does not promise identical output across software or GPUs.",
+        "limitation": "Reference-conditioned XTTS with the reported optional effects. Fixed seed does not promise identical output across software or GPUs; exact historical voice equivalence is not established.",
     }
     output.with_suffix(".json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return report
@@ -206,13 +215,14 @@ def main() -> int:
     parser.add_argument("--download-model", action="store_true", help="Download the pinned public XTTS weights and license to the local cache")
     parser.add_argument("--text-file", type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--effects", choices=["raw", "guard", "guard_dsp", "demon_tone"], help="Override the profile's runtime_effects mode")
     parser.add_argument("--play", action="store_true", help="Play the resulting WAV on this Windows PC")
     parser.add_argument("--inspect", action="store_true", help="Validate references without loading or downloading any model")
     args = parser.parse_args()
     try:
         profile, references = load_profile(args.profile)
         if args.inspect:
-            print(json.dumps({"profile": profile.get("id"), "references_verified": len(references), "original_dsp_available": False}))
+            print(json.dumps({"profile": profile.get("id"), "references_verified": len(references), "original_effects_source_available": True}))
             return 0
         if args.download_model:
             download_model(args.model_dir)
@@ -222,7 +232,7 @@ def main() -> int:
             raise ValueError("Rendering requires --text-file and --output")
         if args.output.exists() or args.output.with_suffix(".json").exists():
             raise ValueError("Choose a new output filename; existing previews are preserved")
-        report = render(profile, references, args.text_file.read_text(encoding="utf-8-sig").strip(), args.model_dir, args.output)
+        report = render(profile, references, args.text_file.read_text(encoding="utf-8-sig").strip(), args.model_dir, args.output, args.effects)
         print(json.dumps({"output": str(args.output.resolve()), "audio_seconds": report["audio_seconds"], "pipeline": report["pipeline"]}))
         if args.play:
             import winsound

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include "question_audio_policy.h"
+#include "response_recovery_policy.h"
 
 namespace companion_live_barge {
 // This cursor follows an input across the old response's interruption boundary.
@@ -11,7 +12,8 @@ namespace companion_live_barge {
 // it with the captured audio prevents replaying its prefix on the next turn.
 struct UploadCursor {
     std::size_t samples = 0;
-    std::int64_t started_us = 0, next_send_us = 0, response_deadline_us = 0;
+    std::int64_t started_us = 0, next_send_us = 0;
+    companion_response::Watchdog response;
 
     constexpr bool Valid(std::size_t available, std::size_t capacity) const {
         return samples <= available && available <= capacity;
