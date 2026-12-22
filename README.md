@@ -52,6 +52,14 @@ Double-click these CMD launchers in the project folder. The programs and their s
 
 Five older test shortcuts are saved in `tools/desktop-shortcuts/`. They retain this computer's original absolute paths. The CMD launchers above locate the programs relative to the project folder.
 
+### Dolphin + Whisper cloud trial
+
+[Try Dolphin Voice.cmd](Try%20Dolphin%20Voice.cmd) runs the [isolated voice benchmark](docs/DOLPHIN_TRIAL.md).
+It sends a verified synthetic question to Cloudflare Whisper and runs Dolphin 3.0 8B
+and the existing streaming XTTS Demon voice on one temporary Modal A10. It checks
+spoken replies, explicit language, simulated interruption and recovery. This
+consumes cloud allowances, not local GPU time. The robot still uses Gemini Live.
+
 ### Optional Venice cloud test
 
 [Try Venice Voice.cmd](Try%20Venice%20Voice.cmd) runs a **free key and access check only**. It uses the project's Python environment as an HTTP client, not an inference host. Enter an inference-only key from the [Venice dashboard](https://venice.ai/settings/api) at the hidden prompt or set `VENICE_API_KEY` for the process. No key is saved. A spending cap does not fund the account.

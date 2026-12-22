@@ -25,7 +25,7 @@ PUBLIC_MODULES = (
 VENDOR_FILES = ('__init__.py', 'compat.py', 'demon_dsp.py', 'pitch_guard.py', 'LICENSE')
 
 
-def build_image():
+def build_image(*, extend=None):
     # Explicit files only: never mount the repository, private directory,
     # credential files, output recordings or an unrelated Dropbox tree.
     image = (modal.Image.debian_slim(python_version='3.12')
@@ -50,6 +50,10 @@ def build_image():
     # cold GPU containers do not need a 2 GB download or private model uploads.
     image = image.run_commands(
         "python -c \"from pathlib import Path; from preview_character_voice import download_model; download_model(Path('/opt/xtts-v2'))\"")
+    # Optional isolated experiments can add public weights and dependencies
+    # here. No private voice material is present in any image build step.
+    if extend is not None:
+        image = extend(image)
     for name in PUBLIC_MODULES:
         image = image.add_local_file(TOOLS / name, '/root/tools/' + name)
     for name in VENDOR_FILES:
